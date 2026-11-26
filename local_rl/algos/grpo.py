@@ -49,6 +49,7 @@ class GRPOConfig:
     max_steps: int = 3                # env steps per episode during training (CPU budget)
     format_reward: float = 0.1
     max_staleness: int = 1
+    cmd_timeout_s: float = 5.0        # per bash action during training rollouts (P1 run saw 20s timeouts stall iters)
     seed: int = 0
 
 
@@ -136,7 +137,9 @@ class GRPOTrainer(Algorithm):
         self.policy.max_new_tokens = self.cfg.max_new_tokens
         self.params = [p for p in self.model.parameters() if p.requires_grad]  # LoRA only
         self.opt = torch.optim.AdamW(self.params, lr=self.cfg.lr, weight_decay=self.cfg.weight_decay)
-        self.worker = RolloutWorker(policy, self.cfg.group_size, self.cfg.max_steps, self.cfg.format_reward)
+        from ..env.sandbox import SubprocessSandbox
+        self.worker = RolloutWorker(policy, self.cfg.group_size, self.cfg.max_steps, self.cfg.format_reward,
+                                    sandbox_factory=lambda: SubprocessSandbox(timeout_s=self.cfg.cmd_timeout_s))
         self.queue = RolloutQueue(max_staleness=self.cfg.max_staleness)
         self.rng = random.Random(self.cfg.seed)
         self.step = 0
@@ -171,6 +174,8 @@ class GRPOTrainer(Algorithm):
                  "format_rate": sum(tu.format_ok for g in groups for t in g.trajs for tu in t.turns)
                  / max(1, sum(len(t.turns) for g in groups for t in g.trajs)),
                  "n_samples": len(samples),
+                 "per_task_reward": {g.task_id: round(sum(t.reward for t in g.trajs) / len(g.trajs), 4) for g in groups},
+                 "per_task_success": {g.task_id: sum(t.success for t in g.trajs) / len(g.trajs) for g in groups},
                  "zero_adv_groups": sum(1 for g in groups if len({round(t.reward, 6) for t in g.trajs}) == 1)}
         return samples, stats
 

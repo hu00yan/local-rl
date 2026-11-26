@@ -102,13 +102,14 @@ def main(argv=None):
     p.add_argument("--eval-samples", type=int, default=1)
     p.add_argument("--save-every", type=int, default=0)
     p.add_argument("--out", default="runs/grpo"); p.add_argument("--resume")
+    p.add_argument("--dtype", help="override preset dtype (e.g. float16 on T4)")
     p.add_argument("--threads", type=int, default=os.cpu_count())
     p.add_argument("--deterministic", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="tiny budget + checkpoint round-trip + logprob check")
     a = p.parse_args(argv)
 
     cfgd = dict(PRESETS[a.preset])
-    for k in ("model", "group_size", "groups_per_iter", "lr"):
+    for k in ("model", "group_size", "groups_per_iter", "lr", "dtype"):
         v = getattr(a, k)
         if v is not None:
             cfgd[k] = v
@@ -162,7 +163,7 @@ def main(argv=None):
     for _ in range(a.iters):
         m = tr.train_iter()
         print(f"iter {m['iter']:3d} reward={m['reward_mean']:+.3f} succ={m['success_rate']:.2f} fmt={m['format_rate']:.2f} "
-              f"loss={m['loss']:+.5f} gnorm={m.get('grad_norm', 0):.3f} n={m['n_samples']} zero_adv_groups={m['zero_adv_groups']} "
+              f"loss={m['loss']:+.5f} gnorm={m.get('grad_norm', 0):.2e} n={m['n_samples']} zero_adv_groups={m['zero_adv_groups']} "
               f"tok={m['tokens_generated']} roll={m['rollout_s']}s learn={m['learn_s']}s peak_rss={m['peak_rss_mb']}MB")
         if a.eval_every and tr.step % a.eval_every == 0:
             do_eval(f"step{tr.step}")
@@ -180,7 +181,7 @@ def main(argv=None):
         after = {k: v for k, v in model.state_dict().items() if "lora_B" in k}
         changed = sum(not torch.equal(before[k], after[k]) for k in before)
         checks["forced_learner_step_updates_lora"] = bool(changed > 0 and m["grad_norm"] > 0)
-        print(f"forced learner step: loss={m['loss']:+.5f} grad_norm={m['grad_norm']:.4f} lora_B tensors changed={changed}/{len(before)}")
+        print(f"forced learner step: loss={m['loss']:+.5f} grad_norm={m['grad_norm']:.2e} lora_B tensors changed={changed}/{len(before)}")
     ck = tr.save(os.path.join(a.out, f"ckpt-{tr.step}"))
     do_eval("after")
 

@@ -7,3 +7,5 @@ data/
 *.local.jsonl
 recorder/macos/.build/
 runs/
+colab/job.py
+*.log

@@ -61,8 +61,24 @@ tests/                 pytest
 - 脱敏覆盖：私钥、AWS、GitHub、OpenAI/Anthropic/xAI、Google、Slack、Stripe、HF、JWT、Bearer、URL 里的凭据，以及高熵的 `password=`/`token=` 赋值；gitleaks 存在时再扫一遍，命中就把 episode 标记为隔离（quarantined）。
 - 家目录变成 `~`，用户名、主机名、邮箱、IP 都替换成稳定的哈希假名。
 
-## 下一步（P1）
-- zsh preexec/precmd hook 记录 cwd + 退出码 + 时长。
-- 把人类 / agent 的 episode 转成 (obs, action) 对，接到沙箱任务里做离线预训练。
-- 第一个真算法插件：流式 AVG/Stream-AC 训练离散动作头（Gumbel-Softmax），以及批量 GRPO 训 LoRA（放在 Colab 上）。
+## P1：真正的 LLM 策略 + GRPO（CPU 上已验证）
+```bash
+uv pip install torch --index-url https://download.pytorch.org/whl/cpu && uv pip install transformers peft accelerate psutil
+python scripts/train_grpo.py --preset cpu --dry-run                 # 约 20 秒：日志概率一致性、强制学习一步、checkpoint 往返
+python scripts/train_grpo.py --preset cpu --tasks all --iters 24 --eval-every 8   # 真训练（CPU 上要几十分钟）
+```
+- `local_rl/llm/policy.py`：`LLMPolicy`（transformers + peft LoRA，默认 Qwen2.5-0.5B-Instruct）。在 assistant 回合里预填 `<action>{"type": "`，并在 `</action>` 处停止生成；预填的部分不参与训练。
+- `local_rl/algos/rollout.py`：`RolloutWorker`（G 个 episode 同步推进，批量生成）、`RolloutQueue`（给每组 rollout 打上策略版本号，太旧的丢掉）。现在是同步的，以后把 worker 挪进线程、进程或 vLLM 时，学习端不用改。
+- `local_rl/algos/grpo.py`：`GRPOTrainer`（注册名 `grpo`），三种优势估计 `dr_grpo | grpo | rloo`，两种损失聚合 `dr_grpo`（常数归一，去掉长度偏差）和 `grpo`，PPO clip，可选对基座的 KL（关掉 adapter 当参考模型），只更新 LoRA。checkpoint 包含 adapter、优化器和全部 RNG 状态，CPU 上能逐位复现。
+- 详细结果见 `docs/p1_cpu_results.md`，上 GPU 之前要过的检查见 `docs/gpu_checklist.md`。
+
+## 路线图
+- **P2 数据 → 训练**：zsh preexec/precmd hook（cwd + 退出码 + 时长）；把人类和 agent 的 episode 转成 (obs, action) 对，先做 SFT/离线 RL 预热，再接 GRPO；任务从真实 session 里自动生成（取最终 diff 和测试当验证器）。
+- **P2 流式算法**：AVG / Stream-AC 训练离散动作头（Gumbel-Softmax），在 Mac 上每步更新一次。
+- **P3 固定的技能层，与任意外层模型协作（用户的核心想法）**：一个小而固定、属于用户的技能层（critic / reranker / proposer，或者一个与模型无关的 skill embedding 加上每个基座一层薄 projector），外层模型可以是本地 27B，也可以是任意 API。换模型时技能层不用重训，只重新拟合 projector 或 LoRA 缓存；类似给 LLM 外挂动作层或视觉层的做法。接口已经在 `adapters/` 里（`CooperativePolicy`）。
+- **P4 模型手术（未来阶段）**：
+  - 权重编辑：ROME/MEMIT 一类的定位后编辑，把高频的个人事实或工具用法直接写进少数几层，与 LoRA 对比；
+  - 循环 / 递归深度层：把某几层做成可以重复执行的 block（looped / recurrent-depth），测试时按难度增加迭代次数，用更少参数换推理深度；
+  - 层的拼接与移植：把技能层当作可插拔的层插进不同基座，验证跨模型的可移植性。
+  这些都只在 P1–P3 的环境、数据和评测稳定之后做，并且先在 0.5B 的 CPU 小模型上验证。
 - 录制器上 Mac 实机编译运行。

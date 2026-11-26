@@ -52,7 +52,7 @@ def load_model(name: str = "Qwen/Qwen2.5-0.5B-Instruct", lora_r: int = 16, lora_
     tok.padding_side = "left"
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    kw = {"torch_dtype": getattr(torch, dtype)}
+    kw = {"dtype": getattr(torch, dtype)}
     if qlora:
         from transformers import BitsAndBytesConfig
         kw["quantization_config"] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
