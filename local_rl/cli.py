@@ -21,6 +21,7 @@ from .episodes import build_episodes
 from .privacy import Anonymizer, ConsentManifest, PrivacyPipeline, gitleaks_available
 from .privacy.consent import DEFAULT_PATH
 from .storage import DEFAULT_ROOT, LocalStore
+from . import record_cli
 
 
 def cmd_consent(a):
@@ -99,6 +100,7 @@ def main(argv=None):
     d = sub.add_parser("demo"); d.add_argument("--task", default="fix_add"); d.add_argument("--seed", type=int, default=0)
     d.add_argument("--policy", choices=["scripted", "random"], default="scripted"); d.add_argument("--store")
     d.set_defaults(fn=cmd_demo)
+    record_cli.add_parser(sub)
     a = p.parse_args(argv)
     if a.cmd == "ingest" and not a.no_gitleaks and not gitleaks_available():
         print("note: gitleaks not found; regex scanner only", file=sys.stderr)

@@ -1,8 +1,10 @@
 #if os(macOS)
 import AppKit
 import ApplicationServices
+import SystemConfiguration
 import CoreGraphics
 import Foundation
+import Darwin
 import RecorderCore
 
 // MARK: - AX helpers
@@ -46,6 +48,9 @@ final class MacRecorder {
     var tap: CFMachPort?
     var shotTimer: Timer?
     var flushTimer: Timer?
+    var statusTimer: Timer?
+    var paused = false
+    var eventCount = 0
 
     init(opts: Options) throws {
         self.opts = opts
@@ -61,7 +66,10 @@ final class MacRecorder {
         var e = extra
         if let b = frontBundle { e["bundle_id"] = .string(b) }
         if let n = frontName { e["app"] = .string(n) }
+        e["os"] = .string("macos")
+        if paused && type != "session_pause" && type != "session_end" && type != "session_resume" { return }
         writer.write(RecorderEvent(type: type, ts: ts, session: session, text: text, extra: e))
+        eventCount += 1
     }
 
     // MARK: element description (redacted)
@@ -109,11 +117,11 @@ final class MacRecorder {
 
     func windowChanged(_ appEl: AXUIElement) {
         flushKeys()
-        if appExcluded { emit("window", ["redacted": .bool(true)]); return }
+        if appExcluded { emit("ui_snapshot", ["redacted": .bool(true)]); return }
         guard let w = axAttr(appEl, kAXFocusedWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID() else { return }
         var budget = opts.axMaxNodes
         let tree = snapshot(w as! AXUIElement, depth: opts.axDepth, budget: &budget)
-        emit("ax_snapshot", text: policy.clean(axString(w as! AXUIElement, kAXTitleAttribute)),
+        emit("ui_snapshot", text: policy.clean(axString(w as! AXUIElement, kAXTitleAttribute)),
              ["tree": tree, "nodes": .int(opts.axMaxNodes - budget)])
     }
 
@@ -177,6 +185,7 @@ final class MacRecorder {
     }
 
     func handle(type: CGEventType, event: CGEvent) {
+        if paused { return }
         let ts = Date().timeIntervalSince1970
         switch type {
         case .keyDown:
@@ -271,17 +280,65 @@ final class MacRecorder {
         }
         if let app = NSWorkspace.shared.frontmostApplication { observe(app: app) }
         if let s = opts.screenshotsEvery { startScreenshots(every: s) }
+        writeStatus()
         flushTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self else { return }
-            for o in self.keys.flushIfIdle(now: Date().timeIntervalSince1970) { self.emitKey(o) }
+            if !self.paused {
+                for o in self.keys.flushIfIdle(now: Date().timeIntervalSince1970) { self.emitKey(o) }
+            }
+        }
+        statusTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let st = self.paused ? "PAUSED" : "RECORDING"
+            print("[local-rl recorder] \(st)  session=\(self.session)  events=\(self.eventCount)  file=\(self.writer.path)")
+            self.writeStatus()
         }
         return true
+    }
+
+    func setPaused(_ p: Bool) {
+        if p == paused { return }
+        if p {
+            flushKeys()
+            paused = true
+            emit("session_pause")
+            print("[local-rl recorder] PAUSED  events=\(eventCount)  file=\(writer.path)  (kill -USR1 \(getpid()) to resume)")
+        } else {
+            paused = false
+            emit("session_resume")
+            print("[local-rl recorder] RECORDING  events=\(eventCount)  file=\(writer.path)")
+        }
+        writeStatus()
+    }
+
+    func writeStatus() {
+        let dir = opts.controlDir
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        let state = paused ? "paused" : "recording"
+        let obj: [String: Any] = [
+            "state": state, "pid": getpid(), "session_id": session, "path": writer.path,
+            "events": eventCount, "os": "macos", "started_at": session,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted]) {
+            let url = URL(fileURLWithPath: dir).appendingPathComponent("recorder.status.json")
+            try? data.write(to: url, options: .atomic)
+        }
+        try? "\(getpid())".write(toFile: (dir as NSString).appendingPathComponent("recorder.pid"),
+                                  atomically: true, encoding: .utf8)
     }
 
     func stop() {
         flushKeys()
         emit("session_end")
         writer.close()
+        // mark stopped
+        let dir = opts.controlDir
+        let obj: [String: Any] = ["state": "stopped", "pid": getpid(), "session_id": session,
+                                  "path": writer.path, "events": eventCount, "os": "macos"]
+        if let data = try? JSONSerialization.data(withJSONObject: obj) {
+            try? data.write(to: URL(fileURLWithPath: dir).appendingPathComponent("recorder.status.json"))
+        }
     }
 }
 
@@ -295,26 +352,72 @@ func checkPermissions(prompt: Bool) -> (ax: Bool, input: Bool) {
     return (ax, input)
 }
 
+func consoleUserMatches() -> Bool {
+    let current = NSUserName()
+    // Fast-user-switch: do not record another person's console session.
+    let console = (SCDynamicStoreCopyConsoleUser(nil, nil, nil) as String?) ?? current
+    return console == current
+}
+
 func runRecorder(_ opts: Options) {
     let perms = checkPermissions(prompt: true)
-    print("Accessibility: \(perms.ax ? "granted" : "MISSING")  Input Monitoring: \(perms.input ? "granted" : "MISSING")")
+    print("Accessibility: \(perms.ax ? "granted" : "MISSING")")
+    print("Input Monitoring: \(perms.input ? "granted" : "MISSING")")
+    if !perms.ax || !perms.input {
+        print("""
+        First-run on a Mac (do this once):
+          1. System Settings → Privacy & Security → Accessibility
+             Click +, add THIS binary (recorder/macos/.build/release/localrl-recorder)
+             and the Terminal (or iTerm / VS Code) you launched it from. Toggle them on.
+          2. System Settings → Privacy & Security → Input Monitoring
+             Add the same binary (and Terminal). Toggle on.
+          3. Fully quit the terminal (Cmd-Q) and open it again, then re-run.
+             Input Monitoring is only applied to new processes.
+          If the binary is not in the list: click + and browse to
+            <repo>/recorder/macos/.build/release/localrl-recorder
+        """)
+    }
     if opts.checkOnly { exit(perms.ax && perms.input ? 0 : 1) }
     guard opts.iConsent || Consent.granted() else {
         print("No consent. Run `python -m local_rl consent init --grant macos_recorder` or pass --i-consent.")
         exit(3)
     }
     guard perms.ax, perms.input else {
-        print("Grant the missing permissions in System Settings > Privacy & Security, then re-run.")
+        print("Grant the missing permissions, Cmd-Q the terminal, and re-run.")
         exit(4)
+    }
+    if !consoleUserMatches() {
+        print("This is not the console user's session; refusing to record another user.")
+        exit(7)
+    }
+    let pidPath = (opts.controlDir as NSString).appendingPathComponent("recorder.pid")
+    if let s = try? String(contentsOfFile: pidPath, encoding: .utf8), let old = Int32(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        if kill(old, 0) == 0 {
+            print("Already running as pid \(old). python -m local_rl record status / stop")
+            exit(9)
+        }
     }
     let rec: MacRecorder
     do { rec = try MacRecorder(opts: opts) } catch { print("cannot open output: \(error)"); exit(5) }
-    guard rec.start() else { print("CGEventTap creation failed (Input Monitoring not effective yet? restart the terminal)"); exit(6) }
-    print("Recording to \(rec.writer.path)  (Ctrl-C to stop)")
+    guard rec.start() else {
+        print("CGEventTap creation failed. Input Monitoring often takes effect only after Cmd-Q and reopening the terminal.")
+        exit(6)
+    }
+    print("Recording this user's session only. Output: \(rec.writer.path)")
+    print("Ctrl-C to stop. Pause: kill -USR1 \(getpid()). Or: python -m local_rl record pause|stop")
     signal(SIGINT, SIG_IGN)
-    let sig = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-    sig.setEventHandler { rec.stop(); print("\nsaved \(rec.writer.path)"); exit(0) }
-    sig.resume()
-    withExtendedLifetime((rec, sig)) { RunLoop.main.run() }
+    signal(SIGTERM, SIG_IGN)
+    signal(SIGUSR1, SIG_IGN)
+    signal(SIGUSR2, SIG_IGN)
+    let onStop = { rec.stop(); print("\nsaved \(rec.writer.path)  events=\(rec.eventCount)"); exit(0) }
+    let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+    sigInt.setEventHandler(handler: onStop); sigInt.resume()
+    let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    sigTerm.setEventHandler(handler: onStop); sigTerm.resume()
+    let sigUsr1 = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+    sigUsr1.setEventHandler { rec.setPaused(!rec.paused) }; sigUsr1.resume()
+    let sigUsr2 = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+    sigUsr2.setEventHandler { rec.setPaused(false) }; sigUsr2.resume()
+    withExtendedLifetime((rec, sigInt, sigTerm, sigUsr1, sigUsr2)) { RunLoop.main.run() }
 }
 #endif

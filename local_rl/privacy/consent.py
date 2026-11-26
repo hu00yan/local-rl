@@ -24,7 +24,8 @@ class ConsentManifest:
     granted_at: float | None = None
     sources: dict[str, bool] = field(default_factory=lambda: {
         "claude_code": False, "codex": False, "cursor": False, "gemini": False,
-        "aider": False, "shell": False, "macos_recorder": False, "sandbox": True,
+        "aider": False, "shell": False, "macos_recorder": False, "linux_recorder": False,
+        "windows_recorder": False, "sandbox": True,
     })
     # What may leave the machine. P0: nothing. Colab training uses only exported,
     # already-redacted episodes the owner explicitly copies.

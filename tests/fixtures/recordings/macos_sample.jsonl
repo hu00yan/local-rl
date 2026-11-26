@@ -1,0 +1,5 @@
+{"source": "macos_recorder", "actor": "user", "kind": "ui", "ts": 1.0, "session_id": "rec-mac", "id": "a", "schema_version": "0.1.0", "extra": {"type": "session_start", "os": "macos"}}
+{"source": "macos_recorder", "actor": "user", "kind": "ui", "ts": 1.1, "session_id": "rec-mac", "text": "Terminal", "id": "b", "schema_version": "0.1.0", "extra": {"type": "app_activated", "os": "macos", "app": "Terminal", "bundle_id": "com.apple.Terminal"}}
+{"source": "macos_recorder", "actor": "user", "kind": "ui", "ts": 1.2, "session_id": "rec-mac", "text": "bash", "id": "c", "schema_version": "0.1.0", "extra": {"type": "ui_snapshot", "os": "macos", "tree": {"role": "AXWindow", "title": "bash", "children": [{"role": "AXTextArea"}]}}}
+{"source": "macos_recorder", "actor": "user", "kind": "ui", "ts": 1.3, "session_id": "rec-mac", "text": "cd src", "id": "d", "schema_version": "0.1.0", "extra": {"type": "type_text", "os": "macos", "end_ts": 1.4, "chars": 6}}
+{"source": "macos_recorder", "actor": "user", "kind": "ui", "ts": 1.5, "session_id": "rec-mac", "text": "cmd+s", "id": "e", "schema_version": "0.1.0", "extra": {"type": "shortcut", "os": "macos"}}

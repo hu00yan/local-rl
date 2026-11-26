@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>localrl-recorder</AssemblyName>
+    <RootNamespace>LocalRlRecorder</RootNamespace>
+    <Description>local-rl Windows operation recorder (listen-only hooks + UI Automation). Untested write-only; no Windows machine was available when this was authored.</Description>
+  </PropertyGroup>
+</Project>

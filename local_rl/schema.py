@@ -28,6 +28,8 @@ class Source(str, Enum):
     AIDER = "aider"
     SHELL = "shell"
     MACOS = "macos_recorder"
+    LINUX = "linux_recorder"
+    WINDOWS = "windows_recorder"
     SANDBOX = "sandbox"
 
 

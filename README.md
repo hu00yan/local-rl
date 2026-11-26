@@ -7,7 +7,7 @@
 ## 现在能跑的
 ```bash
 uv venv .venv && . .venv/bin/activate && uv pip install pytest
-python -m pytest -q                       # 32 passed
+python -m pytest -q
 python -m local_rl tasks                  # 5 个玩具任务
 python -m local_rl demo --task fix_add    # 脚本策略端到端解一题（成功 → return≈+0.96）
 python -m local_rl demo --policy random   # 随机策略（会失败，用来看奖励和截断）
@@ -30,8 +30,11 @@ local_rl/
                        env.py（gym 风格 reset/step，验证器钩子）| tasks.py（5 个任务）| textio.py（与模型无关的文本协议）
   algos/               插件接口 Policy / Algorithm(observe=流式, update=批量) + 脚本/随机策略 + noop 算法
   adapters/            技能层插件桩：prefix / projector / action-head / LoRA（白盒）；critic / reranker / proposer（黑盒，可配 API 模型）
-recorder/macos/        Swift 全操作录制器（CGEventTap + Accessibility + NSWorkspace，可选截图）
-docs/compression.md    32GB M1 Pro 上的压缩候选（带来源）
+recorder/macos/        Swift 录制器（CGEventTap + AX + NSWorkspace，可选截图）
+  linux/               evdev 或 X11 RECORD + AT-SPI / xprop
+  windows/             C#：WH_*_LL + UI Automation（未在 Windows 上跑过）
+docs/compression.md    32GB M1 Pro 上的压缩候选
+docs/cua_compat.md     与 OpenCUA / OSWorld 动作格式的投影（不自造方言）
 tests/                 pytest
 ```
 
@@ -72,6 +75,28 @@ python scripts/train_grpo.py --preset cpu --tasks all --iters 24 --eval-every 8 
 - `local_rl/algos/grpo.py`：`GRPOTrainer`（注册名 `grpo`），三种优势估计 `dr_grpo | grpo | rloo`，两种损失聚合 `dr_grpo`（常数归一，去掉长度偏差）和 `grpo`，PPO clip，可选对基座的 KL（关掉 adapter 当参考模型），只更新 LoRA。checkpoint 包含 adapter、优化器和全部 RNG 状态，CPU 上能逐位复现。
 - 详细结果见 `docs/p1_cpu_results.md`，上 GPU 之前要过的检查见 `docs/gpu_checklist.md`。
 
+
+## 操作录制器（Linux / macOS / Windows）
+
+在**你自己的机器上、先同意、前台可见**地记录键鼠和界面结构，写成统一的 Event JSONL。默认不录屏。三个录制器是三个独立的原生程序，只共用本仓库的事件 schema 和隐私/同意流水线。
+
+```bash
+python -m local_rl consent init --grant linux_recorder    # 或 macos_recorder / windows_recorder
+python -m local_rl record check     # 看权限和后端（evdev / X11 / AT-SPI 等）
+python -m local_rl record start     # 前台，有状态行；Ctrl-C 停止
+# 另一个终端：
+python -m local_rl record status
+python -m local_rl record pause     # 继续：record resume
+python -m local_rl record stop
+python -m local_rl record inspect   # 打印时间线，并映射到 OpenCUA / pyautogui
+```
+
+- **macOS（可在你的 M1 Pro 上编译运行）**：逐步说明见 `recorder/macos/README.md`（第一次：`swift build -c release`，在系统设置里给**二进制本身**开辅助功能和输入监控，然后 Cmd-Q 终端再开）。
+- **Linux（本开发机可测）**：`recorder/linux/README.md`。有 `/dev/input` 用 evdev，否则用 X11 RECORD。Wayland 上没有可移植的全局键鼠协议，没有 evdev 就录不到点击和按键，这一点是诚实写进 README 的。
+- **Windows（没有机器可测，源码按能编译来写）**：`recorder/windows/README.md`。`dotnet build -c Release` 后由同一套 CLI 启动。
+
+密码框和密码管理器默认脱敏。事件可通过 `ingest` 再走一遍隐私流水线。GUI 动作如何接到 OSWorld / OpenCUA：见 `docs/cua_compat.md`。
+
 ## 路线图
 - **P2 数据 → 训练**：zsh preexec/precmd hook（cwd + 退出码 + 时长）；把人类和 agent 的 episode 转成 (obs, action) 对，先做 SFT/离线 RL 预热，再接 GRPO；任务从真实 session 里自动生成（取最终 diff 和测试当验证器）。
 - **P2 流式算法**：AVG / Stream-AC 训练离散动作头（Gumbel-Softmax），在 Mac 上每步更新一次。
@@ -81,4 +106,4 @@ python scripts/train_grpo.py --preset cpu --tasks all --iters 24 --eval-every 8 
   - 循环 / 递归深度层：把某几层做成可以重复执行的 block（looped / recurrent-depth），测试时按难度增加迭代次数，用更少参数换推理深度；
   - 层的拼接与移植：把技能层当作可插拔的层插进不同基座，验证跨模型的可移植性。
   这些都只在 P1–P3 的环境、数据和评测稳定之后做，并且先在 0.5B 的 CPU 小模型上验证。
-- 录制器上 Mac 实机编译运行。
+- 在 Mac 上第一次 `swift build -c release` 并完成辅助功能 / 输入监控授权（见 recorder/macos/README.md）。
