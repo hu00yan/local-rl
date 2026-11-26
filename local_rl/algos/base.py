@@ -43,7 +43,7 @@ class Policy(abc.ABC):
     @abc.abstractmethod
     def act(self, obs_text: str, obs: Observation) -> Action: ...
 
-    def reset(self, task_id: str | None = None) -> None:  # noqa: B027
+    def reset(self, task_id: str | None = None, task=None) -> None:  # noqa: B027
         pass
 
 
@@ -71,7 +71,7 @@ class Algorithm(abc.ABC):
 
 def run_episode(env: CodingEnv, algo: Algorithm) -> tuple[Episode, list[Transition], dict]:
     obs, info = env.reset()
-    algo.policy.reset(env.task.id)
+    algo.policy.reset(env.task.id, task=env.task)
     text = render_observation(obs)
     total, trans, metrics = 0.0, [], []
     while True:

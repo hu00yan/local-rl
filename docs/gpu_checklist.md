@@ -33,3 +33,14 @@ GPU 很少，所以规则是：**能在 CPU 上验证的，全部先在 CPU 上�
 | 首次训练 `colab-1.5b --tasks all --iters 20 --eval-every 10` | 每次迭代：10 组 × 8 个 episode × ≤4 步，rollout 约 40–60 秒，学习约 5–10 秒；20 次迭代约 20–25 分钟；3 次评测约 3 分钟；安装和下载约 4 分钟 | 30–35 |
 | **合计** | | **约 35–45 分钟 L4** |
 跑之前先用 `colab usage` 看 L4 每小时消耗多少计算单元，再乘以上面的时间。
+
+## E. 2026-11-26 当晚的积分检查（只读，未开会话）
+```
+$ colab usage
+Current balance: 0.00 compute units
+Usage rate: 0.00/hr
+Active assignments: 0
+$ colab sessions
+[colab] No active sessions found on server.
+```
+按硬规则：**余额不足，跳过 GPU/TPU 运行**。TPU 也不作为替代方案，见 `docs/tpu_vs_gpu.md`。积分到账后从上面的 B.1 重新开始。

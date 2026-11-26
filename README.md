@@ -35,6 +35,10 @@ recorder/macos/        Swift 录制器（CGEventTap + AX + NSWorkspace，可选�
   windows/             C#：WH_*_LL + UI Automation（未在 Windows 上跑过）
 docs/compression.md    32GB M1 Pro 上的压缩候选
 docs/cua_compat.md     与 OpenCUA / OSWorld 动作格式的投影（不自造方言）
+docs/gpu_checklist.md  上 Colab GPU 前的检查清单和 L4 预算
+docs/tpu_vs_gpu.md     TPU vs GPU 调查和第一次加速器实验的结论
+docs/heldout_eval.md   训练组 / 对照组 / 基座在留出任务上的评测
+dist-packages/         macOS 录制器的 tar.gz / zip（给 M1 Pro 用，不是 Python 的 dist/）
 tests/                 pytest
 ```
 
@@ -74,7 +78,14 @@ python scripts/train_grpo.py --preset cpu --tasks all --iters 24 --eval-every 8 
 - `local_rl/algos/rollout.py`：`RolloutWorker`（G 个 episode 同步推进，批量生成）、`RolloutQueue`（给每组 rollout 打上策略版本号，太旧的丢掉）。现在是同步的，以后把 worker 挪进线程、进程或 vLLM 时，学习端不用改。
 - `local_rl/algos/grpo.py`：`GRPOTrainer`（注册名 `grpo`），三种优势估计 `dr_grpo | grpo | rloo`，两种损失聚合 `dr_grpo`（常数归一，去掉长度偏差）和 `grpo`，PPO clip，可选对基座的 KL（关掉 adapter 当参考模型），只更新 LoRA。checkpoint 包含 adapter、优化器和全部 RNG 状态，CPU 上能逐位复现。
 - 详细结果见 `docs/p1_cpu_results.md`，上 GPU 之前要过的检查见 `docs/gpu_checklist.md`。
-
+- **留出 / 生成任务**（不进入 `--tasks all` 训练集）：`local_rl/env/tasks.py` 里的 `HELDOUT` 和 `generate_tasks(n, seed)`。冻结贪心评测：
+  ```bash
+  python scripts/eval_policy.py \
+      --adapters base= control=runs/cpu-control/ckpt-24/adapter trained=runs/cpu-main/ckpt-24/adapter \
+      --sets train,heldout,generated --max-steps 2,8 --out runs/heldout-eval
+  ```
+  数字写在 `docs/heldout_eval.md`。
+- 格式无关的过程奖励（可选，默认关）：`--process-solved 0.4 --process-delta 0.05`，再配合 `--format-reward` 和 `--max-train-s`（例如 5400 秒封顶）。
 
 ## 操作录制器（Linux / macOS / Windows）
 
@@ -91,7 +102,7 @@ python -m local_rl record stop
 python -m local_rl record inspect   # 打印时间线，并映射到 OpenCUA / pyautogui
 ```
 
-- **macOS（可在你的 M1 Pro 上编译运行）**：逐步说明见 `recorder/macos/README.md`（第一次：`swift build -c release`，在系统设置里给**二进制本身**开辅助功能和输入监控，然后 Cmd-Q 终端再开）。
+- **macOS（可在你的 M1 Pro 上编译运行）**：逐步说明见 `recorder/macos/README.md`（第一次：`swift build -c release`，在系统设置里给**二进制本身**开辅助功能和输入监控，然后 Cmd-Q 终端再开）。拷到 Mac 的包在 `dist-packages/localrl-macos-recorder-*.tar.gz`（也有 zip），用 `python scripts/package_macos_recorder.py` 重新打包。
 - **Linux（本开发机可测）**：`recorder/linux/README.md`。有 `/dev/input` 用 evdev，否则用 X11 RECORD。Wayland 上没有可移植的全局键鼠协议，没有 evdev 就录不到点击和按键，这一点是诚实写进 README 的。
 - **Windows（没有机器可测，源码按能编译来写）**：`recorder/windows/README.md`。`dotnet build -c Release` 后由同一套 CLI 启动。
 
@@ -106,4 +117,5 @@ python -m local_rl record inspect   # 打印时间线，并映射到 OpenCUA / p
   - 循环 / 递归深度层：把某几层做成可以重复执行的 block（looped / recurrent-depth），测试时按难度增加迭代次数，用更少参数换推理深度；
   - 层的拼接与移植：把技能层当作可插拔的层插进不同基座，验证跨模型的可移植性。
   这些都只在 P1–P3 的环境、数据和评测稳定之后做，并且先在 0.5B 的 CPU 小模型上验证。
-- 在 Mac 上第一次 `swift build -c release` 并完成辅助功能 / 输入监控授权（见 recorder/macos/README.md）。
+- 在 Mac 上第一次 `swift build -c release` 并完成辅助功能 / 输入监控授权（见 recorder/macos/README.md）。拷贝包：`dist-packages/localrl-macos-recorder-*.tar.gz`。
+- **第一次加速器实验用 L4 GPU，不用 TPU**（理由见 `docs/tpu_vs_gpu.md`）。现有 PyTorch+peft GRPO 在 TPU 上不是低风险路径。2026-11-26 查过 `colab usage`：余额 0.00 compute units，所以当晚没有开任何 GPU/TPU 会话。

@@ -48,6 +48,8 @@ class GRPOConfig:
     max_new_tokens: int = 96
     max_steps: int = 3                # env steps per episode during training (CPU budget)
     format_reward: float = 0.1
+    process_solved: float = 0.0     # mid-episode verifier pass (format-agnostic)
+    process_delta: float = 0.0      # workspace file-set changed (format-agnostic)
     max_staleness: int = 1
     cmd_timeout_s: float = 5.0        # per bash action during training rollouts (P1 run saw 20s timeouts stall iters)
     seed: int = 0
@@ -139,7 +141,8 @@ class GRPOTrainer(Algorithm):
         self.opt = torch.optim.AdamW(self.params, lr=self.cfg.lr, weight_decay=self.cfg.weight_decay)
         from ..env.sandbox import SubprocessSandbox
         self.worker = RolloutWorker(policy, self.cfg.group_size, self.cfg.max_steps, self.cfg.format_reward,
-                                    sandbox_factory=lambda: SubprocessSandbox(timeout_s=self.cfg.cmd_timeout_s))
+                                    sandbox_factory=lambda: SubprocessSandbox(timeout_s=self.cfg.cmd_timeout_s),
+                                    process_solved=self.cfg.process_solved, process_delta=self.cfg.process_delta)
         self.queue = RolloutQueue(max_staleness=self.cfg.max_staleness)
         self.rng = random.Random(self.cfg.seed)
         self.step = 0

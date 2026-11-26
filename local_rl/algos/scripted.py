@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import random
 
-from ..env.tasks import ALL_TASKS as TASKS
+from ..env.tasks import get_task
 from ..schema import Action, Observation
 from .base import Algorithm, Policy, register
 
@@ -13,8 +13,14 @@ class ScriptedPolicy(Policy):
     def __init__(self):
         self._plan: list[dict] = []
 
-    def reset(self, task_id=None):
-        self._plan = list(TASKS[task_id].solution) if task_id in TASKS else []
+    def reset(self, task_id=None, task=None):
+        if task is not None:
+            self._plan = list(task.solution)
+            return
+        try:
+            self._plan = list(get_task(task_id).solution) if task_id else []
+        except KeyError:
+            self._plan = []
 
     def act(self, obs_text: str, obs: Observation) -> Action:
         return Action.from_dict(self._plan.pop(0)) if self._plan else Action(type="submit")

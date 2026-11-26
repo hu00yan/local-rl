@@ -48,3 +48,10 @@ Wayland **没有**可移植的全局键盘/鼠标监听协议。本录制器在�
 
 ## 隐私
 密码框（AT-SPI role/state 含 password/protected）只记 `[REDACTED:secure]` 和字符数。1Password、Bitwarden、KeePassXC、Seahorse、KWallet 等不会记下键入、标题或值。入库时 Python 隐私流水线会再跑一遍。
+
+## 故障排除
+- `record check` 会分别探测 evdev、X11 RECORD、AT-SPI。有 `/dev/input` 读权限就走 evdev；否则退到 X11 RECORD。两者都没有就只能尝试记焦点/树，启动时会说明。
+- AT-SPI 总线在、但桌面是无头/空会话时，控件树可能是空的。录制器会退回到 X11 窗口标题（`_NET_ACTIVE_WINDOW` / `xprop`），不会因此退出。
+- X11 RECORD 必须用**两个** Display 连接：一个给 `record_enable_context`（会阻塞），一个给本地事件和 `record_disable_context`。共用一个连接会在停录时触发 `XError`。
+- 暂停 / 继续是 `SIGUSR1` / `SIGUSR2`（CLI 的 `record pause` / `resume` 就是发这两个信号）。`Ctrl-C` 或 `SIGTERM` 停止。
+- 不要用 root 跑（除非显式 `--allow-root`），避免听到其他 seat 上的设备。

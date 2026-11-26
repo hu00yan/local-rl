@@ -106,6 +106,12 @@ def main(argv=None):
     p.add_argument("--threads", type=int, default=os.cpu_count())
     p.add_argument("--deterministic", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="tiny budget + checkpoint round-trip + logprob check")
+    p.add_argument("--max-train-s", type=float, default=0, help="stop the train loop after this many seconds (0 = no cap)")
+    p.add_argument("--format-reward", type=float, help="override GRPOConfig.format_reward")
+    p.add_argument("--process-solved", type=float, help="mid-episode verifier-pass bonus (format-agnostic)")
+    p.add_argument("--process-delta", type=float, help="workspace file-set change bonus (format-agnostic)")
+    p.add_argument("--max-steps", type=int, help="env steps per training episode (overrides preset)")
+    p.add_argument("--max-new-tokens", type=int, help="override preset max_new_tokens")
     a = p.parse_args(argv)
 
     cfgd = dict(PRESETS[a.preset])
@@ -136,6 +142,16 @@ def main(argv=None):
     cfg = GRPOConfig(group_size=cfgd["group_size"], groups_per_iter=cfgd["groups_per_iter"], adv=a.adv, loss=a.loss,
                      lr=cfgd["lr"], beta=a.beta, micro_batch=cfgd["micro_batch"], max_new_tokens=cfgd["max_new_tokens"],
                      max_steps=cfgd["max_steps"], seed=a.seed)
+    if a.format_reward is not None:
+        cfg.format_reward = a.format_reward
+    if a.process_solved is not None:
+        cfg.process_solved = a.process_solved
+    if a.process_delta is not None:
+        cfg.process_delta = a.process_delta
+    if a.max_steps is not None:
+        cfg.max_steps = a.max_steps
+    if a.max_new_tokens is not None:
+        cfg.max_new_tokens = a.max_new_tokens
     pol = LLMPolicy(model, tok, max_new_tokens=cfg.max_new_tokens, temperature=cfgd["temperature"])
     tr = GRPOTrainer(pol, tasks, cfg, log_path=os.path.join(a.out, "metrics.jsonl"))
     if a.resume:
@@ -161,6 +177,9 @@ def main(argv=None):
     do_eval("before")
     t_train = time.time()
     for _ in range(a.iters):
+        if a.max_train_s and (time.time() - t_train) >= a.max_train_s:
+            print(f"hit --max-train-s={a.max_train_s:.0f}; stopping after {tr.step} iters")
+            break
         m = tr.train_iter()
         print(f"iter {m['iter']:3d} reward={m['reward_mean']:+.3f} succ={m['success_rate']:.2f} fmt={m['format_rate']:.2f} "
               f"loss={m['loss']:+.5f} gnorm={m.get('grad_norm', 0):.2e} n={m['n_samples']} zero_adv_groups={m['zero_adv_groups']} "
@@ -196,7 +215,8 @@ def main(argv=None):
         print("checkpoint round-trip exact:", checks["ckpt_roundtrip_equal"])
 
     summary = {"preset": a.preset, "cfg": cfgd, "grpo": cfg.__dict__, "device": device, "load_s": round(t_load, 1),
-               "train_s": round(train_s, 1), "iters": a.iters, "s_per_iter": round(train_s / max(1, a.iters), 1),
+               "train_s": round(train_s, 1), "iters": len(tr.history), "iters_requested": a.iters,
+               "s_per_iter": round(train_s / max(1, len(tr.history)), 1),
                "tokens_generated": sum(h["tokens_generated"] for h in tr.history),
                "peak_rss_mb": _peak_rss_mb(), "trainable_params": n_train, "total_params": n_all,
                "reward_curve": [round(h["reward_mean"], 4) for h in tr.history],

@@ -221,3 +221,56 @@ def add_parser(sub):
     ins = rs.add_parser("inspect"); ins.add_argument("file", nargs="?"); ins.add_argument("--out")
     ins.set_defaults(fn=cmd_inspect)
     r.set_defaults(fn=lambda a: (r.print_help(), 0)[1])
+
+
+def cmd_consent(a) -> int:
+    m = ConsentManifest.load(a.path)
+    if a.grant:
+        m.grant(*a.grant)
+    print("wrote", m.save(a.path))
+    print(json.dumps(m.sources, indent=2))
+    return 0
+
+
+def main(argv=None) -> int:
+    """Standalone entry: python -m local_rl.record_cli <consent|start|stop|...>
+
+    Used by the macOS recorder tarball so consent/inspect work without importing
+    the training stack (env, algos, connectors).
+    """
+    import argparse
+    p = argparse.ArgumentParser(prog="python -m local_rl.record_cli")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("consent")
+    c.add_argument("action", choices=["init"])
+    c.add_argument("--grant", nargs="*")
+    c.add_argument("--path", default=str(DEFAULT_PATH))
+    c.set_defaults(fn=cmd_consent)
+    add_parser(sub)
+    # add_parser nests everything under "record"; also accept the subcommands at the top level
+    # so `python -m local_rl.record_cli start` works in the tarball README.
+    add_parser_flat(sub)
+    a = p.parse_args(argv)
+    return a.fn(a) or 0
+
+
+def add_parser_flat(sub):
+    """Top-level aliases of the record subcommands (start/stop/inspect/...)."""
+    st = sub.add_parser("start")
+    st.add_argument("--out"); st.add_argument("--i-consent", action="store_true")
+    st.add_argument("--no-text", action="store_true")
+    st.add_argument("--screenshots-every", type=float)
+    st.add_argument("--detach", action="store_true")
+    st.set_defaults(fn=cmd_start)
+    sub.add_parser("stop").set_defaults(fn=cmd_stop)
+    sub.add_parser("pause").set_defaults(fn=cmd_pause)
+    sub.add_parser("resume").set_defaults(fn=cmd_resume)
+    sub.add_parser("status").set_defaults(fn=cmd_status)
+    sub.add_parser("check").set_defaults(fn=cmd_check)
+    ins = sub.add_parser("inspect"); ins.add_argument("file", nargs="?"); ins.add_argument("--out")
+    ins.set_defaults(fn=cmd_inspect)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

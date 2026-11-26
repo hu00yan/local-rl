@@ -48,9 +48,11 @@ class Group:
 
 class RolloutWorker:
     def __init__(self, policy, group_size: int = 4, max_steps: int | None = None, format_reward: float = 0.1,
-                 sandbox_factory=None):
+                 sandbox_factory=None, process_solved: float = 0.0, process_delta: float = 0.0):
         self.policy, self.G, self.max_steps = policy, group_size, max_steps
         self.format_reward = format_reward
+        self.process_solved = process_solved  # format-agnostic: mid-episode verifier already passes
+        self.process_delta = process_delta    # format-agnostic: workspace file set changed
         self.sandbox_factory = sandbox_factory
 
     def rollout_group(self, task: Task) -> Group:
@@ -61,6 +63,9 @@ class RolloutWorker:
         obs = [e.reset()[0] for e in envs]
         turns: list[list[Turn]] = [[] for _ in envs]
         rets = [0.0] * self.G
+        proc = [0.0] * self.G
+        solved = [False] * self.G
+        prev_files = [tuple(e.sb.list_files()) for e in envs]
         infos: list[dict] = [{} for _ in envs]
         active = list(range(self.G))
         try:
@@ -72,10 +77,12 @@ class RolloutWorker:
                     turns[i].append(Turn(g.prompt_ids, g.completion_ids, g.text, ok, g.meta.get("truncated", False)))
                     obs[i], r, term, trunc, info = envs[i].step(action)
                     rets[i] += r
-                    if term or trunc:
-                        infos[i] = info
-                    else:
+                    if not (term or trunc):
+                        proc[i] += _process_bonus(envs[i], solved, prev_files, i,
+                                                  self.process_solved, self.process_delta)
                         still.append(i)
+                    else:
+                        infos[i] = info
                 active = still
         finally:
             for e in envs:
@@ -84,8 +91,31 @@ class RolloutWorker:
         for i in range(self.G):
             fmt = sum(t.format_ok for t in turns[i]) / max(1, len(turns[i]))
             trajs.append(Trajectory(task.id, turns[i], rets[i], bool(infos[i].get("success")),
-                                    reward=rets[i] + self.format_reward * fmt, steps=len(turns[i])))
+                                    reward=rets[i] + self.format_reward * fmt + proc[i],
+                                    steps=len(turns[i])))
         return Group(task.id, trajs, self.policy.version, time.time() - t0)
+
+
+
+def _process_bonus(env, solved: list[bool], prev_files: list[tuple], i: int,
+                   process_solved: float, process_delta: float) -> float:
+    """Dense, format-agnostic progress: reward a changed workspace and a mid-episode solve.
+
+    Does not look at whether the action JSON was well-formed — only at the sandbox state.
+    """
+    bonus = 0.0
+    files = tuple(env.sb.list_files())
+    if process_delta and files != prev_files[i]:
+        bonus += process_delta
+    prev_files[i] = files
+    if process_solved and not solved[i]:
+        try:
+            if env.sb.exec(env.task.verify_cmd).exit_code == 0:
+                bonus += process_solved
+                solved[i] = True
+        except (OSError, PermissionError):
+            pass
+    return bonus
 
 
 class RolloutQueue:
