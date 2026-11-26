@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import random
 
-from ..env.tasks import TASKS
+from ..env.tasks import ALL_TASKS as TASKS
 from ..schema import Action, Observation
 from .base import Algorithm, Policy, register
 

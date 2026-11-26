@@ -1,0 +1,266 @@
+"""GRPO trainer plugin (LoRA-only), with Dr.GRPO and RLOO variants.
+
+Group sampling: for each task, G episodes are rolled out with the current policy
+(RolloutWorker). Every turn (prompt -> completion) of an episode shares the
+episode's advantage (outcome reward, multi-turn).
+
+Advantages (cfg.adv):
+  "dr_grpo"  A_i = R_i - mean(R)                      (Liu et al. 2025, "Understanding R1-Zero-Like
+                                                       Training", arXiv:2503.20783: drop std normalisation)
+  "grpo"     A_i = (R_i - mean(R)) / (std(R) + eps)   (DeepSeekMath, arXiv:2402.03300)
+  "rloo"     A_i = R_i - mean_{j!=i} R_j = G/(G-1) (R_i - mean(R))   (Ahmadian et al. 2024, arXiv:2402.14740)
+
+Loss aggregation (cfg.loss):
+  "dr_grpo"  sum_tokens( -min(r A, clip(r) A) ) / (N_samples * max_new_tokens)  -- constant normaliser,
+             removes GRPO's length bias.
+  "grpo"     mean over samples of per-sequence token mean (original, length-biased).
+Optional KL to the frozen base (adapter disabled), k3 estimator, cfg.beta (default 0).
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import random
+import time
+from dataclasses import asdict, dataclass, field
+
+import torch
+
+from ..env.tasks import Task
+from .base import Algorithm, register
+from .rollout import Group, RolloutQueue, RolloutWorker
+
+
+@dataclass
+class GRPOConfig:
+    group_size: int = 4
+    groups_per_iter: int = 4          # tasks sampled per iteration
+    adv: str = "dr_grpo"              # dr_grpo | grpo | rloo
+    loss: str = "dr_grpo"             # dr_grpo | grpo
+    lr: float = 5e-5
+    weight_decay: float = 0.0
+    clip_eps: float = 0.2
+    beta: float = 0.0                 # KL to base; 0 = off (Dr.GRPO default)
+    ppo_epochs: int = 1
+    micro_batch: int = 4
+    max_grad_norm: float = 1.0
+    max_new_tokens: int = 96
+    max_steps: int = 3                # env steps per episode during training (CPU budget)
+    format_reward: float = 0.1
+    max_staleness: int = 1
+    seed: int = 0
+
+
+def compute_advantages(rewards: list[float], mode: str = "dr_grpo", eps: float = 1e-4) -> list[float]:
+    n = len(rewards)
+    if n == 0:
+        return []
+    mean = sum(rewards) / n
+    if mode == "dr_grpo":
+        return [r - mean for r in rewards]
+    if mode == "grpo":
+        std = math.sqrt(sum((r - mean) ** 2 for r in rewards) / max(1, n - 1)) if n > 1 else 0.0
+        return [(r - mean) / (std + eps) for r in rewards]
+    if mode == "rloo":
+        if n == 1:
+            return [0.0]
+        s = sum(rewards)
+        return [r - (s - r) / (n - 1) for r in rewards]
+    raise ValueError(mode)
+
+
+def policy_loss(logp: torch.Tensor, old_logp: torch.Tensor, adv: torch.Tensor, mask: torch.Tensor,
+                clip_eps: float, loss_type: str, norm_const: float, ref_logp: torch.Tensor | None = None,
+                beta: float = 0.0) -> tuple[torch.Tensor, dict]:
+    """logp/old_logp/mask: [B, T]; adv: [B]. Returns (loss, stats). Loss is already scaled so that
+    summing over micro-batches gives the full-batch loss (for dr_grpo, norm_const = N_samples*max_new_tokens;
+    for grpo, norm_const = N_samples)."""
+    ratio = torch.exp(logp - old_logp)
+    a = adv.unsqueeze(1)
+    unclipped, clipped = ratio * a, torch.clamp(ratio, 1 - clip_eps, 1 + clip_eps) * a
+    per_tok = -torch.min(unclipped, clipped)
+    if ref_logp is not None and beta > 0:
+        d = ref_logp - logp
+        per_tok = per_tok + beta * (torch.exp(d) - d - 1)  # k3 KL estimator
+    per_tok = per_tok * mask
+    if loss_type == "dr_grpo":
+        loss = per_tok.sum() / norm_const
+    elif loss_type == "grpo":
+        loss = (per_tok.sum(1) / mask.sum(1).clamp(min=1)).sum() / norm_const
+    else:
+        raise ValueError(loss_type)
+    with torch.no_grad():
+        clipfrac = (((ratio - 1).abs() > clip_eps).float() * mask).sum() / mask.sum().clamp(min=1)
+    return loss, {"clipfrac": float(clipfrac)}
+
+
+def _batch_tensors(samples, pad_id: int, device):
+    """Left-pad prompt+completion so every completion ends at the last position."""
+    seqs = [s["prompt_ids"] + s["completion_ids"] for s in samples]
+    L = max(len(x) for x in seqs)
+    T = max(len(s["completion_ids"]) for s in samples)
+    ids = torch.full((len(seqs), L), pad_id, dtype=torch.long)
+    att = torch.zeros((len(seqs), L), dtype=torch.long)
+    cmask = torch.zeros((len(seqs), T), dtype=torch.float32)
+    for i, (x, s) in enumerate(zip(seqs, samples)):
+        ids[i, L - len(x):] = torch.tensor(x)
+        att[i, L - len(x):] = 1
+        c = len(s["completion_ids"])
+        cmask[i, T - c:] = 1.0
+    pos = (att.cumsum(-1) - 1).clamp(min=0)
+    return ids.to(device), att.to(device), pos.to(device), cmask.to(device), T
+
+
+def sequence_logprobs(model, samples, pad_id: int, temperature: float = 1.0) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-token log-probs of each completion under the *sampling* distribution (logits / temperature):
+    [B, T] aligned to the right, plus mask."""
+    device = next(model.parameters()).device
+    ids, att, pos, cmask, T = _batch_tensors(samples, pad_id, device)
+    out = model(input_ids=ids, attention_mask=att, position_ids=pos, logits_to_keep=T + 1)
+    logits = out.logits[:, :-1, :].float() / max(temperature, 1e-6)  # predicts the last T tokens
+    targets = ids[:, -T:]
+    logp = torch.log_softmax(logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    return logp * cmask, cmask
+
+
+@register("grpo")
+class GRPOTrainer(Algorithm):
+    mode = "batch"
+
+    def __init__(self, policy, tasks: list[Task], cfg: GRPOConfig | None = None, log_path: str | None = None):
+        super().__init__(policy)
+        self.cfg = cfg or GRPOConfig()
+        self.tasks = tasks
+        self.model, self.tok = policy.model, policy.tok
+        self.policy.max_new_tokens = self.cfg.max_new_tokens
+        self.params = [p for p in self.model.parameters() if p.requires_grad]  # LoRA only
+        self.opt = torch.optim.AdamW(self.params, lr=self.cfg.lr, weight_decay=self.cfg.weight_decay)
+        self.worker = RolloutWorker(policy, self.cfg.group_size, self.cfg.max_steps, self.cfg.format_reward)
+        self.queue = RolloutQueue(max_staleness=self.cfg.max_staleness)
+        self.rng = random.Random(self.cfg.seed)
+        self.step = 0
+        self.history: list[dict] = []
+        self.log_path = log_path
+
+    # ---- rollout side -------------------------------------------------------------------
+    def produce(self) -> list[Group]:
+        k = min(self.cfg.groups_per_iter, len(self.tasks))
+        chosen = self.rng.sample(self.tasks, k)
+        groups = [self.worker.rollout_group(t) for t in chosen]
+        for g in groups:
+            self.queue.put(g)
+        return groups
+
+    # ---- learner side -------------------------------------------------------------------
+    def _samples(self, groups: list[Group]) -> tuple[list[dict], dict]:
+        samples, rewards_all, succ = [], [], []
+        for g in groups:
+            rs = [t.reward for t in g.trajs]
+            advs = compute_advantages(rs, self.cfg.adv)
+            rewards_all += rs
+            succ += [t.success for t in g.trajs]
+            for t, a in zip(g.trajs, advs):
+                if abs(a) < 1e-8:
+                    continue  # zero-advantage samples contribute nothing; skip the compute
+                for turn in t.turns:
+                    if turn.completion_ids:
+                        samples.append({"prompt_ids": turn.prompt_ids, "completion_ids": turn.completion_ids, "adv": a})
+        stats = {"reward_mean": sum(rewards_all) / max(1, len(rewards_all)),
+                 "success_rate": sum(succ) / max(1, len(succ)),
+                 "format_rate": sum(tu.format_ok for g in groups for t in g.trajs for tu in t.turns)
+                 / max(1, sum(len(t.turns) for g in groups for t in g.trajs)),
+                 "n_samples": len(samples),
+                 "zero_adv_groups": sum(1 for g in groups if len({round(t.reward, 6) for t in g.trajs}) == 1)}
+        return samples, stats
+
+    def consume(self, groups: list[Group]) -> dict:
+        cfg = self.cfg
+        samples, stats = self._samples(groups)
+        if not samples:
+            self.step += 1
+            return {**stats, "loss": 0.0, "skipped": True}
+        pad = self.tok.pad_token_id
+        mbs = [samples[i:i + cfg.micro_batch] for i in range(0, len(samples), cfg.micro_batch)]
+        self.model.eval()  # no dropout -> old/new logp identical at epoch 0
+        with torch.no_grad():
+            olds = [sequence_logprobs(self.model, mb, pad, self.policy.temperature)[0] for mb in mbs]
+            refs = None
+            if cfg.beta > 0:
+                with self.model.disable_adapter():
+                    refs = [sequence_logprobs(self.model, mb, pad, self.policy.temperature)[0] for mb in mbs]
+        norm = len(samples) * (cfg.max_new_tokens if cfg.loss == "dr_grpo" else 1)
+        total_loss, clipfracs, gnorm = 0.0, [], 0.0
+        for _ in range(cfg.ppo_epochs):
+            self.opt.zero_grad(set_to_none=True)
+            for j, mb in enumerate(mbs):
+                logp, mask = sequence_logprobs(self.model, mb, pad, self.policy.temperature)
+                adv = torch.tensor([s["adv"] for s in mb], dtype=logp.dtype, device=logp.device)
+                loss, st = policy_loss(logp, olds[j], adv, mask, cfg.clip_eps, cfg.loss, norm,
+                                       refs[j] if refs else None, cfg.beta)
+                loss.backward()
+                total_loss += float(loss.detach())
+                clipfracs.append(st["clipfrac"])
+            gnorm = float(torch.nn.utils.clip_grad_norm_(self.params, cfg.max_grad_norm))
+            self.opt.step()
+        self.step += 1
+        self.policy.version += 1
+        return {**stats, "loss": total_loss / cfg.ppo_epochs, "grad_norm": gnorm,
+                "clipfrac": sum(clipfracs) / max(1, len(clipfracs)), "skipped": False}
+
+    def train_iter(self) -> dict:
+        t0 = time.time()
+        self.produce()
+        t1 = time.time()
+        groups = self.queue.get_batch(self.cfg.groups_per_iter, self.policy.version, timeout=0)
+        self.last_groups = groups
+        m = self.consume(groups)
+        m.update(iter=self.step, rollout_s=round(t1 - t0, 2), learn_s=round(time.time() - t1, 2),
+                 tokens_generated=sum(len(tu.completion_ids) for g in groups for t in g.trajs for tu in t.turns),
+                 rss_mb=_rss_mb(), peak_rss_mb=_peak_rss_mb())
+        self.history.append(m)
+        if self.log_path:
+            with open(self.log_path, "a") as f:
+                f.write(json.dumps(m) + "\n")
+        return m
+
+    def update(self, episodes):
+        raise NotImplementedError("GRPO consumes Groups produced by its RolloutWorker; use train_iter().")
+
+    # ---- checkpointing -------------------------------------------------------------------
+    def save(self, path: str) -> str:
+        os.makedirs(path, exist_ok=True)
+        self.model.save_pretrained(os.path.join(path, "adapter"))
+        torch.save({"opt": self.opt.state_dict(), "step": self.step, "version": self.policy.version,
+                    "cfg": asdict(self.cfg), "rng": self.rng.getstate(), "torch_rng": torch.get_rng_state(),
+                    "py_rng": random.getstate(), "history": self.history}, os.path.join(path, "trainer_state.pt"))
+        return path
+
+    def load(self, path: str) -> None:
+        from peft import set_peft_model_state_dict
+        from safetensors.torch import load_file
+        st = load_file(os.path.join(path, "adapter", "adapter_model.safetensors"))
+        set_peft_model_state_dict(self.model, st)
+        s = torch.load(os.path.join(path, "trainer_state.pt"), weights_only=False)
+        self.opt.load_state_dict(s["opt"])
+        self.step, self.policy.version, self.history = s["step"], s["version"], s["history"]
+        self.rng.setstate(s["rng"])
+        torch.set_rng_state(s["torch_rng"])
+        random.setstate(s["py_rng"])
+
+    def state_dict(self):
+        return {"step": self.step, "version": self.policy.version}
+
+
+def _rss_mb() -> float:
+    try:
+        import psutil
+        return round(psutil.Process().memory_info().rss / 2**20, 1)
+    except ImportError:
+        return -1.0
+
+
+def _peak_rss_mb() -> float:
+    import resource
+    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(r / 1024 if os.uname().sysname == "Linux" else r / 2**20, 1)

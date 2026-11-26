@@ -60,5 +60,21 @@ def parse_action(text: str) -> Action:
     return Action(type="submit")
 
 
+def parse_action_strict(text: str) -> tuple[Action, bool]:
+    """Like parse_action, but also reports whether the output followed the protocol exactly
+    (one well-formed <action>{json}</action>). Used for format reward / diagnostics."""
+    m = re.search(r"<action>\s*(\{.*?\})\s*(?:</action>|$)", text.strip(), re.S)
+    if m:
+        try:
+            d = json.loads(m.group(1))
+            if isinstance(d, dict) and d.get("type") in ("bash", "write_file", "read_file", "submit"):
+                a = Action.from_dict(d)
+                ok = not ((a.type == "bash" and not a.command) or (a.type in ("write_file", "read_file") and not a.path))
+                return a, ok
+        except json.JSONDecodeError:
+            pass
+    return parse_action(text), False
+
+
 def render_action(a: Action) -> str:
     return f"<action>{json.dumps(a.to_dict(), ensure_ascii=False)}</action>"

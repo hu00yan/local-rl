@@ -69,5 +69,33 @@ _reg(Task(
 ))
 
 
-def get_task(task_id: str) -> Task:
-    return TASKS[task_id]
+# ---------------- Curriculum (one-action tasks) for tiny CPU models ----------------
+CURRICULUM: dict[str, Task] = {}
+
+
+def _cur(t: Task) -> Task:
+    CURRICULUM[t.id] = t
+    return t
+
+
+_cur(Task(id="touch_done", prompt="Create an empty file named done.txt, then submit.", files={},
+          verify_cmd="test -f done.txt", max_steps=3,
+          solution=[{"type": "bash", "command": "touch done.txt"}, {"type": "submit"}]))
+_cur(Task(id="mkdir_out", prompt="Create a directory named out, then submit.", files={},
+          verify_cmd="test -d out", max_steps=3,
+          solution=[{"type": "bash", "command": "mkdir out"}, {"type": "submit"}]))
+_cur(Task(id="write_42", prompt="Write the number 42 into a file named answer.txt, then submit.", files={},
+          verify_cmd="grep -q 42 answer.txt", max_steps=3,
+          solution=[{"type": "bash", "command": "echo 42 > answer.txt"}, {"type": "submit"}]))
+_cur(Task(id="delete_tmp", prompt="Delete the file junk.tmp, then submit.", files={"junk.tmp": "x\n"},
+          verify_cmd="test ! -e junk.tmp", max_steps=3,
+          solution=[{"type": "bash", "command": "rm junk.tmp"}, {"type": "submit"}]))
+_cur(Task(id="copy_file", prompt="Copy a.txt to b.txt, then submit.", files={"a.txt": "hello\n"},
+          verify_cmd="cmp -s a.txt b.txt", max_steps=3,
+          solution=[{"type": "bash", "command": "cp a.txt b.txt"}, {"type": "submit"}]))
+
+ALL_TASKS: dict[str, Task] = {**CURRICULUM, **TASKS}
+
+
+def get_task(task_id: str) -> Task:  # noqa: F811  (re-define to include curriculum)
+    return ALL_TASKS[task_id]

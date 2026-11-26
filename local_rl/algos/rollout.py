@@ -1,0 +1,111 @@
+"""Rollout / learner split (async-ready, synchronous for now).
+
+RolloutWorker  : runs G copies of one task in lockstep with batched generation, returns a Group.
+RolloutQueue   : bounded queue between workers and the learner; tags each group with the policy
+                 version that produced it and drops groups that are too stale (max_staleness).
+                 Today the trainer calls produce() then consume() in one thread; moving the worker
+                 into a thread/process (or onto a vLLM server) only requires calling put()/get() from
+                 different places — the learner already handles off-policy groups via the PPO ratio.
+"""
+from __future__ import annotations
+
+import queue
+import time
+from dataclasses import dataclass, field
+
+from ..env.env import CodingEnv
+from ..env.tasks import Task
+from ..env.textio import parse_action_strict, render_observation
+
+
+@dataclass
+class Turn:
+    prompt_ids: list[int]
+    completion_ids: list[int]
+    text: str
+    format_ok: bool
+    truncated: bool = False
+
+
+@dataclass
+class Trajectory:
+    task_id: str
+    turns: list[Turn]
+    env_return: float
+    success: bool
+    reward: float = 0.0          # env_return + shaping used for the advantage
+    steps: int = 0
+
+
+@dataclass
+class Group:
+    task_id: str
+    trajs: list[Trajectory]
+    version: int
+    gen_time_s: float = 0.0
+    meta: dict = field(default_factory=dict)
+
+
+class RolloutWorker:
+    def __init__(self, policy, group_size: int = 4, max_steps: int | None = None, format_reward: float = 0.1,
+                 sandbox_factory=None):
+        self.policy, self.G, self.max_steps = policy, group_size, max_steps
+        self.format_reward = format_reward
+        self.sandbox_factory = sandbox_factory
+
+    def rollout_group(self, task: Task) -> Group:
+        t0 = time.time()
+        if self.max_steps:
+            task = Task(**{**task.__dict__, "max_steps": min(task.max_steps, self.max_steps)})
+        envs = [CodingEnv(task, sandbox=self.sandbox_factory() if self.sandbox_factory else None) for _ in range(self.G)]
+        obs = [e.reset()[0] for e in envs]
+        turns: list[list[Turn]] = [[] for _ in envs]
+        rets = [0.0] * self.G
+        infos: list[dict] = [{} for _ in envs]
+        active = list(range(self.G))
+        try:
+            while active:
+                outs = self.policy.generate_batch([render_observation(obs[i], include_spec=False) for i in active])
+                still = []
+                for i, g in zip(active, outs):
+                    action, ok = parse_action_strict(g.text)
+                    turns[i].append(Turn(g.prompt_ids, g.completion_ids, g.text, ok, g.meta.get("truncated", False)))
+                    obs[i], r, term, trunc, info = envs[i].step(action)
+                    rets[i] += r
+                    if term or trunc:
+                        infos[i] = info
+                    else:
+                        still.append(i)
+                active = still
+        finally:
+            for e in envs:
+                e.close()
+        trajs = []
+        for i in range(self.G):
+            fmt = sum(t.format_ok for t in turns[i]) / max(1, len(turns[i]))
+            trajs.append(Trajectory(task.id, turns[i], rets[i], bool(infos[i].get("success")),
+                                    reward=rets[i] + self.format_reward * fmt, steps=len(turns[i])))
+        return Group(task.id, trajs, self.policy.version, time.time() - t0)
+
+
+class RolloutQueue:
+    def __init__(self, maxsize: int = 64, max_staleness: int = 1):
+        self.q: queue.Queue[Group] = queue.Queue(maxsize)
+        self.max_staleness = max_staleness
+        self.dropped = 0
+
+    def put(self, g: Group) -> None:
+        self.q.put(g)
+
+    def get_batch(self, n: int, current_version: int, timeout: float | None = None) -> list[Group]:
+        out: list[Group] = []
+        while len(out) < n:
+            try:
+                g = self.q.get(timeout=timeout)
+            except queue.Empty:
+                break
+            if current_version - g.version > self.max_staleness:
+                self.dropped += 1
+                continue
+            out.append(g)
+        return out
