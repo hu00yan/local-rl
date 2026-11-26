@@ -1,0 +1,150 @@
+"""Isolated workspaces.
+
+SubprocessSandbox (default, works everywhere): a fresh temp dir per episode,
+commands via `bash -c` with cwd pinned, a scrubbed environment (no inherited
+tokens / API keys, HOME pointed into the sandbox), timeouts, output caps,
+and best-effort rlimits (CPU, memory, file size, nproc) on POSIX. NOT a security
+boundary against a malicious model — use DockerSandbox (network=none) for that.
+
+DockerSandbox: same API, runs each command via `docker exec` inside a
+long-lived container with the workspace bind-mounted and --network none.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import uuid
+from dataclasses import dataclass
+
+SAFE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TERM")
+
+
+@dataclass
+class ExecResult:
+    exit_code: int
+    output: str
+    timed_out: bool = False
+
+
+def _limits(cpu_s: int, mem_mb: int):
+    def fn():
+        try:
+            import resource
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
+            try:
+                resource.setrlimit(resource.RLIMIT_AS, (mem_mb << 20, mem_mb << 20))
+            except (ValueError, OSError):
+                pass  # macOS often rejects RLIMIT_AS
+            os.setsid()
+        except Exception:
+            pass
+    return fn
+
+
+class SubprocessSandbox:
+    kind = "subprocess"
+
+    def __init__(self, timeout_s: float = 20, max_output: int = 20000, cpu_s: int = 30, mem_mb: int = 2048):
+        self.timeout_s, self.max_output, self.cpu_s, self.mem_mb = timeout_s, max_output, cpu_s, mem_mb
+        self.root: str | None = None
+
+    def reset(self, files: dict[str, str] | None = None) -> str:
+        self.close()
+        self.root = tempfile.mkdtemp(prefix="localrl-ws-")
+        os.makedirs(os.path.join(self.root, ".home"), exist_ok=True)
+        for rel, content in (files or {}).items():
+            self.write(rel, content)
+        return self.root
+
+    def _resolve(self, rel: str) -> str:
+        assert self.root, "call reset() first"
+        p = os.path.realpath(os.path.join(self.root, rel))
+        if not (p == os.path.realpath(self.root) or p.startswith(os.path.realpath(self.root) + os.sep)):
+            raise PermissionError(f"path escapes sandbox: {rel}")
+        return p
+
+    def write(self, rel: str, content: str) -> None:
+        p = self._resolve(rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    def read(self, rel: str) -> str:
+        with open(self._resolve(rel), encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    def list_files(self) -> list[str]:
+        assert self.root
+        out = []
+        for d, dirs, files in os.walk(self.root):
+            dirs[:] = [x for x in dirs if not x.startswith(".")]
+            for fn in files:
+                out.append(os.path.relpath(os.path.join(d, fn), self.root))
+        return sorted(out)
+
+    def env(self) -> dict[str, str]:
+        e = {k: os.environ[k] for k in SAFE_ENV_KEYS if k in os.environ}
+        e.update(HOME=os.path.join(self.root or "/tmp", ".home"), PYTHONDONTWRITEBYTECODE="1", LOCALRL_SANDBOX="1")
+        return e
+
+    def exec(self, command: str, timeout_s: float | None = None) -> ExecResult:
+        assert self.root, "call reset() first"
+        try:
+            p = subprocess.run(["bash", "-c", command], cwd=self.root, env=self.env(), stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout_s or self.timeout_s,
+                               preexec_fn=_limits(self.cpu_s, self.mem_mb) if os.name == "posix" else None)
+            out = p.stdout.decode("utf-8", errors="replace")
+            code, to = p.returncode, False
+        except subprocess.TimeoutExpired as ex:
+            out = (ex.stdout or b"").decode("utf-8", errors="replace") + "\n[timeout]"
+            code, to = 124, True
+        if len(out) > self.max_output:
+            out = out[: self.max_output] + "\n[...output truncated]"
+        return ExecResult(code, out, to)
+
+    def close(self) -> None:
+        if self.root and os.path.isdir(self.root):
+            shutil.rmtree(self.root, ignore_errors=True)
+        self.root = None
+
+
+class DockerSandbox(SubprocessSandbox):
+    kind = "docker"
+
+    def __init__(self, image: str = "python:3.12-slim", **kw):
+        super().__init__(**kw)
+        self.image = image
+        self.container: str | None = None
+        if not shutil.which("docker"):
+            raise RuntimeError("docker not found; use SubprocessSandbox")
+
+    def reset(self, files=None) -> str:
+        root = super().reset(files)
+        self.container = f"localrl-{uuid.uuid4().hex[:10]}"
+        subprocess.run(["docker", "run", "-d", "--rm", "--name", self.container, "--network", "none",
+                        "--memory", f"{self.mem_mb}m", "--pids-limit", "256", "-v", f"{root}:/ws", "-w", "/ws",
+                        self.image, "sleep", "infinity"], check=True, capture_output=True)
+        return root
+
+    def exec(self, command: str, timeout_s: float | None = None) -> ExecResult:
+        try:
+            p = subprocess.run(["docker", "exec", self.container, "bash", "-c", command], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=timeout_s or self.timeout_s)
+            return ExecResult(p.returncode, p.stdout.decode("utf-8", "replace")[: self.max_output])
+        except subprocess.TimeoutExpired:
+            return ExecResult(124, "[timeout]", True)
+
+    def close(self) -> None:
+        if self.container:
+            subprocess.run(["docker", "rm", "-f", self.container], capture_output=True)
+            self.container = None
+        super().close()
+
+
+def make_sandbox(kind: str = "auto", **kw) -> SubprocessSandbox:
+    if kind == "docker" or (kind == "auto" and shutil.which("docker") and os.environ.get("LOCALRL_DOCKER") == "1"):
+        return DockerSandbox(**kw)
+    return SubprocessSandbox(**kw)
