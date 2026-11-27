@@ -42,6 +42,7 @@ class GRPOConfig:
     lr: float = 5e-5
     weight_decay: float = 0.0
     clip_eps: float = 0.2
+    clip_eps_high: float = 0.0        # DAPO clip-higher: >0 uses (1-clip_eps, 1+clip_eps_high); 0 = symmetric
     beta: float = 0.0                 # KL to base; 0 = off (Dr.GRPO default)
     ppo_epochs: int = 1
     micro_batch: int = 4
@@ -84,13 +85,14 @@ def compute_advantages(rewards: list[float], mode: str = "dr_grpo", eps: float =
 def policy_loss(logp: torch.Tensor, old_logp: torch.Tensor, adv: torch.Tensor, mask: torch.Tensor,
                 clip_eps: float, loss_type: str, norm_const: float, ref_logp: torch.Tensor | None = None,
                 beta: float = 0.0, offp: torch.Tensor | None = None,
-                shaping_gamma: float = 0.0) -> tuple[torch.Tensor, dict]:
+                shaping_gamma: float = 0.0, clip_eps_high: float = 0.0) -> tuple[torch.Tensor, dict]:
     """logp/old_logp/mask: [B, T]; adv: [B]. Returns (loss, stats). Loss is already scaled so that
     summing over micro-batches gives the full-batch loss (for dr_grpo, norm_const = N_samples*max_new_tokens;
     for grpo, norm_const = N_samples)."""
     ratio = torch.exp(logp - old_logp)
     a = adv.unsqueeze(1)
-    unclipped, clipped = ratio * a, torch.clamp(ratio, 1 - clip_eps, 1 + clip_eps) * a
+    hi = clip_eps_high if clip_eps_high > 0 else clip_eps
+    unclipped, clipped = ratio * a, torch.clamp(ratio, 1 - clip_eps, 1 + hi) * a
     per_tok = -torch.min(unclipped, clipped)
     if offp is not None and bool(offp.any()):
         # Off-policy (reference) rows, LUFFY policy shaping: objective f(pi) * A with f(x) = x / (x + gamma),
@@ -112,7 +114,7 @@ def policy_loss(logp: torch.Tensor, old_logp: torch.Tensor, adv: torch.Tensor, m
     else:
         raise ValueError(loss_type)
     with torch.no_grad():
-        clipfrac = (((ratio - 1).abs() > clip_eps).float() * mask).sum() / mask.sum().clamp(min=1)
+        clipfrac = (((ratio < 1 - clip_eps) | (ratio > 1 + hi)).float() * mask).sum() / mask.sum().clamp(min=1)
     return loss, {"clipfrac": float(clipfrac)}
 
 
@@ -263,7 +265,7 @@ class GRPOTrainer(Algorithm):
                 adv = torch.tensor([s["adv"] for s in mb], dtype=logp.dtype, device=logp.device)
                 offp = torch.tensor([bool(s.get("offp")) and cfg.guide_shaping > 0 for s in mb], device=logp.device)
                 loss, st = policy_loss(logp, olds[j], adv, mask, cfg.clip_eps, cfg.loss, norm,
-                                       refs[j] if refs else None, cfg.beta, offp, cfg.guide_shaping)
+                                       refs[j] if refs else None, cfg.beta, offp, cfg.guide_shaping, cfg.clip_eps_high)
                 loss.backward()
                 total_loss += float(loss.detach())
                 clipfracs.append(st["clipfrac"])

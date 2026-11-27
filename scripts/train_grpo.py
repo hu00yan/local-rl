@@ -115,6 +115,7 @@ def main(argv=None):
     p.add_argument("--guide", action="store_true", help="LUFFY-style reference trajectory for all-fail groups")
     p.add_argument("--guide-coef", type=float, default=0.5, help="advantage scale for the reference trajectory")
     p.add_argument("--guide-shaping", type=float, default=0.0, help="LUFFY shaping gamma for reference tokens (e.g. 0.1)")
+    p.add_argument("--clip-eps-high", type=float, default=0.0, help="DAPO clip-higher upper bound (e.g. 0.28); 0 = symmetric")
     p.add_argument("--grad-ckpt", action="store_true", help="activation checkpointing in the learner")
     p.add_argument("--micro-batch", type=int, help="override preset micro_batch")
     p.add_argument("--no-trim", action="store_true", help="disable gc+malloc_trim after each iter")
@@ -163,6 +164,7 @@ def main(argv=None):
     if a.micro_batch is not None:
         cfg.micro_batch = a.micro_batch
     cfg.guide_shaping = a.guide_shaping
+    cfg.clip_eps_high = a.clip_eps_high
     cfg.pad_to, cfg.pad_prompt_to = a.pad_to, a.pad_prompt_to
     cfg.guide, cfg.guide_coef, cfg.grad_ckpt, cfg.trim_memory = a.guide, a.guide_coef, a.grad_ckpt, not a.no_trim
     pol = LLMPolicy(model, tok, max_new_tokens=cfg.max_new_tokens, temperature=cfgd["temperature"])
