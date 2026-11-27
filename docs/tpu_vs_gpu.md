@@ -1,3 +1,5 @@
+> 2026-11-27 更新：开训前的测量和重新核对见 [`docs/mfu_audit.md`](mfu_audit.md)。积分仍是 0.00。Tunix 在 v5e-1 上已有 Qwen GRPO 配方，TorchTPU 也有静态 cache / bounded dynamism；**第一次有积分时仍建议先跑 L4**，原因在新文档里，不重复这里的措辞。
+
 # TPU vs GPU：第一次加速器实验怎么选（2026-11-26，Asia/Shanghai）
 
 结论先写在前面：

@@ -29,6 +29,7 @@ import torch
 
 from ..env.tasks import Task
 from .base import Algorithm, register
+from .mfu import QWEN25_05B_PARAMS, summarize as mfu_summarize
 from .rollout import Group, RolloutQueue, RolloutWorker
 
 
@@ -57,6 +58,8 @@ class GRPOConfig:
     guide_shaping: float = 0.0        # >0: LUFFY policy shaping gamma for reference tokens (0 = plain ratio)
     grad_ckpt: bool = False           # activation checkpointing in the learner (peak-RSS control on CPU)
     trim_memory: bool = True          # gc + glibc malloc_trim after every iteration (RSS creep control)
+    pad_to: int = 0                   # learner: pad prompt+completion to this length (0 = per-batch max)
+    pad_prompt_to: int = 0            # generate: left-pad prompts to this length (0 = per-batch max)
     seed: int = 0
 
 
@@ -113,11 +116,21 @@ def policy_loss(logp: torch.Tensor, old_logp: torch.Tensor, adv: torch.Tensor, m
     return loss, {"clipfrac": float(clipfrac)}
 
 
-def _batch_tensors(samples, pad_id: int, device):
-    """Left-pad prompt+completion so every completion ends at the last position."""
+def _batch_tensors(samples, pad_id: int, device, pad_to: int = 0, pad_comp: int = 0):
+    """Left-pad prompt+completion so every completion ends at the last position.
+
+    pad_to > 0 forces a static sequence length (needed for XLA/TPU); sequences longer than
+    pad_to are truncated on the prompt side. pad_comp > 0 forces a static completion width.
+    """
     seqs = [s["prompt_ids"] + s["completion_ids"] for s in samples]
     L = max(len(x) for x in seqs)
     T = max(len(s["completion_ids"]) for s in samples)
+    if pad_comp:
+        T = max(T, pad_comp)
+    if pad_to:
+        L = max(L, pad_to)
+        # If a sequence overshoots, keep the rightmost pad_to tokens (completion stays aligned).
+        seqs = [x[-pad_to:] if len(x) > pad_to else x for x in seqs]
     ids = torch.full((len(seqs), L), pad_id, dtype=torch.long)
     att = torch.zeros((len(seqs), L), dtype=torch.long)
     cmask = torch.zeros((len(seqs), T), dtype=torch.float32)
@@ -130,11 +143,12 @@ def _batch_tensors(samples, pad_id: int, device):
     return ids.to(device), att.to(device), pos.to(device), cmask.to(device), T
 
 
-def sequence_logprobs(model, samples, pad_id: int, temperature: float = 1.0) -> tuple[torch.Tensor, torch.Tensor]:
+def sequence_logprobs(model, samples, pad_id: int, temperature: float = 1.0,
+                      pad_to: int = 0, pad_comp: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-token log-probs of each completion under the *sampling* distribution (logits / temperature):
     [B, T] aligned to the right, plus mask."""
     device = next(model.parameters()).device
-    ids, att, pos, cmask, T = _batch_tensors(samples, pad_id, device)
+    ids, att, pos, cmask, T = _batch_tensors(samples, pad_id, device, pad_to=pad_to, pad_comp=pad_comp)
     out = model(input_ids=ids, attention_mask=att, position_ids=pos, logits_to_keep=T + 1)
     logits = out.logits[:, :-1, :].float() / max(temperature, 1e-6)  # predicts the last T tokens
     targets = ids[:, -T:]
@@ -153,12 +167,15 @@ class GRPOTrainer(Algorithm):
         self.model, self.tok = policy.model, policy.tok
         self.policy.max_new_tokens = self.cfg.max_new_tokens
         self.params = [p for p in self.model.parameters() if p.requires_grad]  # LoRA only
+        self.n_params = sum(p.numel() for n, p in self.model.named_parameters() if "lora_" not in n)
         self.opt = torch.optim.AdamW(self.params, lr=self.cfg.lr, weight_decay=self.cfg.weight_decay)
         from ..env.sandbox import SubprocessSandbox
         self.worker = RolloutWorker(policy, self.cfg.group_size, self.cfg.max_steps, self.cfg.format_reward,
                                     sandbox_factory=lambda: SubprocessSandbox(timeout_s=self.cfg.cmd_timeout_s),
                                     process_solved=self.cfg.process_solved, process_delta=self.cfg.process_delta,
                                     guide=self.cfg.guide)
+        if self.cfg.pad_prompt_to:
+            self.policy.pad_prompt_to = self.cfg.pad_prompt_to
         if self.cfg.grad_ckpt:
             self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
             if hasattr(self.model, "enable_input_require_grads"):
@@ -220,16 +237,18 @@ class GRPOTrainer(Algorithm):
         samples, stats = self._samples(groups)
         if not samples:
             self.step += 1
-            return {**stats, "loss": 0.0, "skipped": True}
+            return {**stats, "loss": 0.0, "skipped": True, "seq_tokens_nonpad": 0, "seq_tokens_packed": 0}
         pad = self.tok.pad_token_id
         mbs = [samples[i:i + cfg.micro_batch] for i in range(0, len(samples), cfg.micro_batch)]
         self.model.eval()  # no dropout -> old/new logp identical at epoch 0
         with torch.no_grad():
-            olds = [sequence_logprobs(self.model, mb, pad, self.policy.temperature)[0] for mb in mbs]
+            olds = [sequence_logprobs(self.model, mb, pad, self.policy.temperature,
+                                    pad_to=cfg.pad_to, pad_comp=cfg.max_new_tokens if cfg.pad_to else 0)[0] for mb in mbs]
             refs = None
             if cfg.beta > 0:
                 with self.model.disable_adapter():
-                    refs = [sequence_logprobs(self.model, mb, pad, self.policy.temperature)[0] for mb in mbs]
+                    refs = [sequence_logprobs(self.model, mb, pad, self.policy.temperature,
+                                         pad_to=cfg.pad_to, pad_comp=cfg.max_new_tokens if cfg.pad_to else 0)[0] for mb in mbs]
         norm = len(samples) * (cfg.max_new_tokens if cfg.loss == "dr_grpo" else 1)
         total_loss, clipfracs, gnorm = 0.0, [], 0.0
         if cfg.grad_ckpt:
@@ -239,7 +258,8 @@ class GRPOTrainer(Algorithm):
         for _ in range(cfg.ppo_epochs):
             self.opt.zero_grad(set_to_none=True)
             for j, mb in enumerate(mbs):
-                logp, mask = sequence_logprobs(self.model, mb, pad, self.policy.temperature)
+                logp, mask = sequence_logprobs(self.model, mb, pad, self.policy.temperature,
+                                           pad_to=cfg.pad_to, pad_comp=cfg.max_new_tokens if cfg.pad_to else 0)
                 adv = torch.tensor([s["adv"] for s in mb], dtype=logp.dtype, device=logp.device)
                 offp = torch.tensor([bool(s.get("offp")) and cfg.guide_shaping > 0 for s in mb], device=logp.device)
                 loss, st = policy_loss(logp, olds[j], adv, mask, cfg.clip_eps, cfg.loss, norm,
@@ -252,8 +272,11 @@ class GRPOTrainer(Algorithm):
         self.model.eval()
         self.step += 1
         self.policy.version += 1
+        seq_tok = sum(len(s["prompt_ids"]) + len(s["completion_ids"]) for s in samples)
+        packed = (cfg.pad_to or 0) * len(samples)
         return {**stats, "loss": total_loss / cfg.ppo_epochs, "grad_norm": gnorm,
-                "clipfrac": sum(clipfracs) / max(1, len(clipfracs)), "skipped": False}
+                "clipfrac": sum(clipfracs) / max(1, len(clipfracs)), "skipped": False,
+                "seq_tokens_nonpad": seq_tok, "seq_tokens_packed": packed or seq_tok}
 
     def train_iter(self) -> dict:
         t0 = time.time()
@@ -262,19 +285,27 @@ class GRPOTrainer(Algorithm):
         groups = self.queue.get_batch(self.cfg.groups_per_iter, self.policy.version, timeout=0)
         self.last_groups = groups
         m = self.consume(groups)
+        learn_s = time.time() - t1
         rss_before_trim = _rss_mb()
         if self.cfg.trim_memory:
             _trim_memory()
         meta = [g.meta for g in groups]
-        m.update(gen_s=round(sum(x.get("gen_s", 0) for x in meta), 2),
-                 env_s=round(sum(x.get("env_s", 0) for x in meta), 2),
+        gen_s = sum(x.get("gen_s", 0) for x in meta)
+        env_s = sum(x.get("env_s", 0) for x in meta)
+        prompt_tok = sum(len(tu.prompt_ids) for g in groups for t in g.trajs for tu in t.turns)
+        new_tok = sum(len(tu.completion_ids) for g in groups for t in g.trajs for tu in t.turns)
+        m.update(gen_s=round(gen_s, 2), env_s=round(env_s, 2),
                  slow=[{"task": g.task_id, **s} for g in groups for s in g.meta.get("slow", [])],
                  guided=[g.task_id for g in groups if g.meta.get("guided")],
                  guided_success=[g.task_id for g in groups if g.meta.get("guided") and g.trajs[-1].success],
                  loadavg_1m=round(os.getloadavg()[0], 2), rss_before_trim_mb=rss_before_trim)
-        m.update(iter=self.step, rollout_s=round(t1 - t0, 2), learn_s=round(time.time() - t1, 2),
-                 tokens_generated=sum(len(tu.completion_ids) for g in groups for t in g.trajs for tu in t.turns),
+        m.update(iter=self.step, rollout_s=round(t1 - t0, 2), learn_s=round(learn_s, 2),
+                 tokens_generated=new_tok, prompt_tokens=prompt_tok,
                  rss_mb=_rss_mb(), peak_rss_mb=_peak_rss_mb())
+        m.update(mfu_summarize(self.n_params or QWEN25_05B_PARAMS, prompt_tok, new_tok,
+                               m.get("seq_tokens_nonpad") or 0, gen_s, env_s, learn_s,
+                               ppo_epochs=self.cfg.ppo_epochs, lora=True,
+                               old_logp=not m.get("skipped"), ref_logp=self.cfg.beta > 0))
         self.history.append(m)
         if self.log_path:
             with open(self.log_path, "a") as f:

@@ -105,6 +105,7 @@ class LLMPolicy(Policy):
         # Prefilled into the assistant turn (not trained on): nudges tiny models into the protocol.
         self.action_prefix = action_prefix
         self.stop_strings = list(stop_strings) if stop_strings else None
+        self.pad_prompt_to = 0  # 0 = pad to the batch max; >0 = static left-pad (XLA/TPU)
         self.version = 0  # incremented by the learner after each update (staleness tracking)
 
     @property
@@ -128,15 +129,22 @@ class LLMPolicy(Policy):
     def generate_batch(self, obs_texts: list[str]) -> list[GenOutput]:
         prompts = [self.prompt_ids(t) for t in obs_texts]
         L = max(len(p) for p in prompts)
+        if self.pad_prompt_to:
+            L = max(L, self.pad_prompt_to)
         pad = self.tok.pad_token_id
         ids = torch.tensor([[pad] * (L - len(p)) + p for p in prompts], device=self.device)
         mask = torch.tensor([[0] * (L - len(p)) + [1] * len(p) for p in prompts], device=self.device)
         was_training = self.model.training
         self.model.eval()
+        # use_cache=True is passed explicitly: GRPOConfig.grad_ckpt sets model.config.use_cache=False
+        # so the learner can checkpoint, but generate must still use a KV cache (otherwise every
+        # decode step is a full-sequence forward). HF now reads use_cache from generation_config,
+        # not model.config, but we do not want to depend on that.
         out = self.model.generate(input_ids=ids, attention_mask=mask, do_sample=self.temperature > 0,
                                   temperature=self.temperature if self.temperature > 0 else None,
                                   top_p=self.top_p, top_k=None, max_new_tokens=self.max_new_tokens,
                                   pad_token_id=pad, eos_token_id=self.tok.eos_token_id,
+                                  use_cache=True,
                                   stop_strings=self.stop_strings, tokenizer=self.tok if self.stop_strings else None)
         if was_training:
             self.model.train()

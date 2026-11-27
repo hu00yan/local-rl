@@ -118,6 +118,8 @@ def main(argv=None):
     p.add_argument("--grad-ckpt", action="store_true", help="activation checkpointing in the learner")
     p.add_argument("--micro-batch", type=int, help="override preset micro_batch")
     p.add_argument("--no-trim", action="store_true", help="disable gc+malloc_trim after each iter")
+    p.add_argument("--pad-to", type=int, default=0, help="static learner seq length (0 = dynamic per micro-batch)")
+    p.add_argument("--pad-prompt-to", type=int, default=0, help="static generate prompt length (0 = dynamic)")
     a = p.parse_args(argv)
 
     cfgd = dict(PRESETS[a.preset])
@@ -161,6 +163,7 @@ def main(argv=None):
     if a.micro_batch is not None:
         cfg.micro_batch = a.micro_batch
     cfg.guide_shaping = a.guide_shaping
+    cfg.pad_to, cfg.pad_prompt_to = a.pad_to, a.pad_prompt_to
     cfg.guide, cfg.guide_coef, cfg.grad_ckpt, cfg.trim_memory = a.guide, a.guide_coef, a.grad_ckpt, not a.no_trim
     pol = LLMPolicy(model, tok, max_new_tokens=cfg.max_new_tokens, temperature=cfgd["temperature"])
     tr = GRPOTrainer(pol, tasks, cfg, log_path=os.path.join(a.out, "metrics.jsonl"))
@@ -193,7 +196,9 @@ def main(argv=None):
         m = tr.train_iter()
         print(f"iter {m['iter']:3d} reward={m['reward_mean']:+.3f} succ={m['success_rate']:.2f} fmt={m['format_rate']:.2f} "
               f"loss={m['loss']:+.5f} gnorm={m.get('grad_norm', 0):.2e} n={m['n_samples']} zero_adv_groups={m['zero_adv_groups']} "
-              f"tok={m['tokens_generated']} roll={m['rollout_s']}s learn={m['learn_s']}s peak_rss={m['peak_rss_mb']}MB")
+              f"tok={m['tokens_generated']} roll={m['rollout_s']}s learn={m['learn_s']}s peak_rss={m['peak_rss_mb']}MB "
+              f"mfu_gen={m.get('mfu_generate', 0):.4f} mfu_learn={m.get('mfu_learn', 0):.4f} "
+              f"mfu_iter={m.get('mfu_iter_wall', 0):.4f} tok/s_gen={m.get('tok_s_generate', 0):.1f}")
         if a.eval_every and tr.step % a.eval_every == 0:
             do_eval(f"step{tr.step}")
         if a.save_every and tr.step % a.save_every == 0:
