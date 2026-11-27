@@ -86,7 +86,7 @@ class CodingEnv:
                 pass
             else:
                 out, code = f"unknown action type {action.type!r}", 2
-        except (OSError, PermissionError) as e:
+        except (OSError, PermissionError, TypeError, ValueError) as e:  # e.g. {"content": 42} from the model
             out, code = f"{type(e).__name__}: {e}", 1
             reward -= self.error_penalty
         if action.type != "submit":

@@ -65,7 +65,7 @@ _reg(Task(
     files={"README.md": "# toy\n"},
     verify_cmd="git log -1 --format=%s | grep -qx init && git ls-files --error-unmatch README.md >/dev/null",
     solution=[{"type": "bash", "command": "git init -q && git add README.md && "
-               "git -c user.name=agent -c user.email=agent@localhost commit -qm init"}, {"type": "submit"}],
+               "git commit -qm init"}, {"type": "submit"}],
 ))
 
 
@@ -162,7 +162,7 @@ _hold(Task(
     files={"CHANGES.md": "# changes\n"},
     verify_cmd="git log -1 --format=%s | grep -qx first && git ls-files --error-unmatch CHANGES.md >/dev/null",
     solution=[{"type": "bash", "command": "git init -q && git add CHANGES.md && "
-               "git -c user.name=agent -c user.email=agent@localhost commit -qm first"}, {"type": "submit"}],
+               "git commit -qm first"}, {"type": "submit"}],
 ))
 
 
@@ -262,7 +262,7 @@ def generate_tasks(n: int = 10, seed: int = 0) -> dict[str, Task]:
                     verify_cmd=f"git log -1 --format=%s | grep -qx {msg} && git ls-files --error-unmatch {fname} >/dev/null",
                     solution=[{"type": "bash", "command":
                                f"git init -q && git add {fname} && "
-                               f"git -c user.name=agent -c user.email=agent@localhost commit -qm {msg}"},
+                               f"git commit -qm {msg}"},
                               {"type": "submit"}])
 
     families = [write_n, touch, mkdir, delete, copy, count, fix, create, rename, gitmsg]

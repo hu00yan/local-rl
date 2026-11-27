@@ -52,6 +52,10 @@ class GRPOConfig:
     process_delta: float = 0.0      # workspace file-set changed (format-agnostic)
     max_staleness: int = 1
     cmd_timeout_s: float = 5.0        # per bash action during training rollouts (P1 run saw 20s timeouts stall iters)
+    guide: bool = False               # LUFFY-style off-policy reference trajectory for all-fail groups
+    guide_coef: float = 0.5           # scale on the reference's advantage
+    grad_ckpt: bool = False           # activation checkpointing in the learner (peak-RSS control on CPU)
+    trim_memory: bool = True          # gc + glibc malloc_trim after every iteration (RSS creep control)
     seed: int = 0
 
 
@@ -142,7 +146,13 @@ class GRPOTrainer(Algorithm):
         from ..env.sandbox import SubprocessSandbox
         self.worker = RolloutWorker(policy, self.cfg.group_size, self.cfg.max_steps, self.cfg.format_reward,
                                     sandbox_factory=lambda: SubprocessSandbox(timeout_s=self.cfg.cmd_timeout_s),
-                                    process_solved=self.cfg.process_solved, process_delta=self.cfg.process_delta)
+                                    process_solved=self.cfg.process_solved, process_delta=self.cfg.process_delta,
+                                    guide=self.cfg.guide)
+        if self.cfg.grad_ckpt:
+            self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            if hasattr(self.model, "enable_input_require_grads"):
+                self.model.enable_input_require_grads()
+            self.model.config.use_cache = False  # generate() passes use_cache explicitly
         self.queue = RolloutQueue(max_staleness=self.cfg.max_staleness)
         self.rng = random.Random(self.cfg.seed)
         self.step = 0
@@ -163,9 +173,19 @@ class GRPOTrainer(Algorithm):
         samples, rewards_all, succ = [], [], []
         for g in groups:
             rs = [t.reward for t in g.trajs]
-            advs = compute_advantages(rs, self.cfg.adv)
-            rewards_all += rs
-            succ += [t.success for t in g.trajs]
+            if any(t.guided for t in g.trajs):
+                # Guided group = every on-policy sample failed. Run 1 (cpu-guided-v1) included the reference in
+                # the group mean, which gave all G failures a large negative advantage: sampled success on
+                # already-solved tasks fell 1.0 -> 0.25 in 6 iters. Now only the reference moves:
+                # A_ref = coef * (R_ref - mean(R_on_policy)); on-policy members get 0.
+                onp_r = [t.reward for t in g.trajs if not t.guided]
+                base = sum(onp_r) / max(1, len(onp_r))
+                advs = [self.cfg.guide_coef * (t.reward - base) if t.guided else 0.0 for t in g.trajs]
+            else:
+                advs = compute_advantages(rs, self.cfg.adv)
+            onp = [t for t in g.trajs if not t.guided]
+            rewards_all += [t.reward for t in onp]
+            succ += [t.success for t in onp]
             for t, a in zip(g.trajs, advs):
                 if abs(a) < 1e-8:
                     continue  # zero-advantage samples contribute nothing; skip the compute
@@ -174,11 +194,12 @@ class GRPOTrainer(Algorithm):
                         samples.append({"prompt_ids": turn.prompt_ids, "completion_ids": turn.completion_ids, "adv": a})
         stats = {"reward_mean": sum(rewards_all) / max(1, len(rewards_all)),
                  "success_rate": sum(succ) / max(1, len(succ)),
-                 "format_rate": sum(tu.format_ok for g in groups for t in g.trajs for tu in t.turns)
-                 / max(1, sum(len(t.turns) for g in groups for t in g.trajs)),
+                 "format_rate": sum(tu.format_ok for g in groups for t in g.trajs if not t.guided for tu in t.turns)
+                 / max(1, sum(len(t.turns) for g in groups for t in g.trajs if not t.guided)),
                  "n_samples": len(samples),
                  "per_task_reward": {g.task_id: round(sum(t.reward for t in g.trajs) / len(g.trajs), 4) for g in groups},
-                 "per_task_success": {g.task_id: sum(t.success for t in g.trajs) / len(g.trajs) for g in groups},
+                 "per_task_success": {g.task_id: sum(t.success for t in g.trajs if not t.guided)
+                                      / max(1, sum(not t.guided for t in g.trajs)) for g in groups},
                  "zero_adv_groups": sum(1 for g in groups if len({round(t.reward, 6) for t in g.trajs}) == 1)}
         return samples, stats
 
@@ -199,6 +220,10 @@ class GRPOTrainer(Algorithm):
                     refs = [sequence_logprobs(self.model, mb, pad, self.policy.temperature)[0] for mb in mbs]
         norm = len(samples) * (cfg.max_new_tokens if cfg.loss == "dr_grpo" else 1)
         total_loss, clipfracs, gnorm = 0.0, [], 0.0
+        if cfg.grad_ckpt:
+            # HF only checkpoints when module.training is True. Qwen2 attention_dropout and our LoRA dropout
+            # are 0, so train mode gives the same logits as eval (old/new logp still match at epoch 0).
+            self.model.train()
         for _ in range(cfg.ppo_epochs):
             self.opt.zero_grad(set_to_none=True)
             for j, mb in enumerate(mbs):
@@ -211,6 +236,7 @@ class GRPOTrainer(Algorithm):
                 clipfracs.append(st["clipfrac"])
             gnorm = float(torch.nn.utils.clip_grad_norm_(self.params, cfg.max_grad_norm))
             self.opt.step()
+        self.model.eval()
         self.step += 1
         self.policy.version += 1
         return {**stats, "loss": total_loss / cfg.ppo_epochs, "grad_norm": gnorm,
@@ -223,6 +249,16 @@ class GRPOTrainer(Algorithm):
         groups = self.queue.get_batch(self.cfg.groups_per_iter, self.policy.version, timeout=0)
         self.last_groups = groups
         m = self.consume(groups)
+        rss_before_trim = _rss_mb()
+        if self.cfg.trim_memory:
+            _trim_memory()
+        meta = [g.meta for g in groups]
+        m.update(gen_s=round(sum(x.get("gen_s", 0) for x in meta), 2),
+                 env_s=round(sum(x.get("env_s", 0) for x in meta), 2),
+                 slow=[{"task": g.task_id, **s} for g in groups for s in g.meta.get("slow", [])],
+                 guided=[g.task_id for g in groups if g.meta.get("guided")],
+                 guided_success=[g.task_id for g in groups if g.meta.get("guided") and g.trajs[-1].success],
+                 loadavg_1m=round(os.getloadavg()[0], 2), rss_before_trim_mb=rss_before_trim)
         m.update(iter=self.step, rollout_s=round(t1 - t0, 2), learn_s=round(time.time() - t1, 2),
                  tokens_generated=sum(len(tu.completion_ids) for g in groups for t in g.trajs for tu in t.turns),
                  rss_mb=_rss_mb(), peak_rss_mb=_peak_rss_mb())
@@ -258,6 +294,18 @@ class GRPOTrainer(Algorithm):
 
     def state_dict(self):
         return {"step": self.step, "version": self.policy.version}
+
+
+def _trim_memory() -> None:
+    """Return freed heap to the OS. Variable-length prompt/completion tensors fragment glibc's arenas,
+    which shows up as monotonic RSS growth even though live tensors do not grow."""
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
 
 
 def _rss_mb() -> float:

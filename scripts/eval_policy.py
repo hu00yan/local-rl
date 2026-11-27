@@ -33,6 +33,9 @@ def resolve_tasks(name: str, gen_n: int, gen_seed: int):
         return list(HELDOUT.values())
     if name == "generated":
         return list(generate_tasks(gen_n, gen_seed).values())
+    if name.startswith("generated@"):  # generated@SEEDxN, e.g. generated@1x20 (a fresh, never-inspected draw)
+        seed, n = name.split("@", 1)[1].split("x")
+        return list(generate_tasks(int(n), int(seed)).values())
     raise ValueError(name)
 
 
@@ -91,6 +94,7 @@ def main(argv=None):
     p.add_argument("--max-steps", default="2,8", help="comma-separated step caps; each is run")
     p.add_argument("--max-new-tokens", type=int, default=48)
     p.add_argument("--samples", type=int, default=1)
+    p.add_argument("--temperature", type=float, default=0.0, help="0 = greedy; >0 samples (seeded per cell)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--threads", type=int, default=0)
     p.add_argument("--out", default="runs/heldout-eval")
@@ -128,8 +132,9 @@ def main(argv=None):
                 tasks = resolve_tasks(set_name, a.gen_n, a.gen_seed)
                 for cap in step_caps:
                     t1 = time.time()
+                    set_seed(a.seed)  # same sampling noise for every adapter in a cell
                     ev = evaluate(model, tok, tasks, a.max_new_tokens, cap, samples=a.samples,
-                                  temperature=0.0, log=traces, policy_tag=name, set_name=set_name)
+                                  temperature=a.temperature, log=traces, policy_tag=name, set_name=set_name)
                     ev.update(policy=name, adapter=path, set=set_name, max_steps=cap,
                               eval_s=round(time.time() - t1, 1))
                     results.append(ev)
@@ -137,7 +142,8 @@ def main(argv=None):
                           f"format={ev['format_rate']:.2f} {ev['per_task']} ({ev['eval_s']}s)", flush=True)
 
     summary = {"model": a.model, "results": results, "wall_s": round(time.time() - t0, 1),
-               "gen_n": a.gen_n, "gen_seed": a.gen_seed, "samples": a.samples}
+               "gen_n": a.gen_n, "gen_seed": a.gen_seed, "samples": a.samples,
+               "temperature": a.temperature}
     with open(os.path.join(a.out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
     with open(os.path.join(a.out, "eval.jsonl"), "w") as f:

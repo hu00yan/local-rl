@@ -35,6 +35,7 @@ class Trajectory:
     success: bool
     reward: float = 0.0          # env_return + shaping used for the advantage
     steps: int = 0
+    guided: bool = False         # off-policy reference trajectory (excluded from on-policy stats)
 
 
 @dataclass
@@ -48,12 +49,15 @@ class Group:
 
 class RolloutWorker:
     def __init__(self, policy, group_size: int = 4, max_steps: int | None = None, format_reward: float = 0.1,
-                 sandbox_factory=None, process_solved: float = 0.0, process_delta: float = 0.0):
+                 sandbox_factory=None, process_solved: float = 0.0, process_delta: float = 0.0,
+                 slow_s: float = 10.0, guide: bool = False):
         self.policy, self.G, self.max_steps = policy, group_size, max_steps
         self.format_reward = format_reward
         self.process_solved = process_solved  # format-agnostic: mid-episode verifier already passes
         self.process_delta = process_delta    # format-agnostic: workspace file set changed
         self.sandbox_factory = sandbox_factory
+        self.slow_s = slow_s  # steps slower than this are recorded in Group.meta["slow"] (stall forensics)
+        self.guide = guide    # off-policy expert guidance when the whole group fails (see guided_trajectory)
 
     def rollout_group(self, task: Task) -> Group:
         t0 = time.time()
@@ -68,13 +72,22 @@ class RolloutWorker:
         prev_files = [tuple(e.sb.list_files()) for e in envs]
         infos: list[dict] = [{} for _ in envs]
         active = list(range(self.G))
+        gen_s = env_s = 0.0
+        slow: list[dict] = []
         try:
             while active:
+                tg = time.time()
                 outs = self.policy.generate_batch([render_observation(obs[i], include_spec=False) for i in active])
+                dt = time.time() - tg
+                gen_s += dt
+                if dt > self.slow_s:
+                    slow.append({"where": "generate", "s": round(dt, 2), "batch": len(active),
+                                 "prompt_tokens": max(len(g.prompt_ids) for g in outs)})
                 still = []
                 for i, g in zip(active, outs):
                     action, ok = parse_action_strict(g.text)
                     turns[i].append(Turn(g.prompt_ids, g.completion_ids, g.text, ok, g.meta.get("truncated", False)))
+                    te = time.time()
                     obs[i], r, term, trunc, info = envs[i].step(action)
                     rets[i] += r
                     if not (term or trunc):
@@ -83,6 +96,10 @@ class RolloutWorker:
                         still.append(i)
                     else:
                         infos[i] = info
+                    dt = time.time() - te
+                    env_s += dt
+                    if dt > self.slow_s:
+                        slow.append({"where": "env", "s": round(dt, 2), "action": action.to_dict()})
                 active = still
         finally:
             for e in envs:
@@ -93,7 +110,53 @@ class RolloutWorker:
             trajs.append(Trajectory(task.id, turns[i], rets[i], bool(infos[i].get("success")),
                                     reward=rets[i] + self.format_reward * fmt + proc[i],
                                     steps=len(turns[i])))
-        return Group(task.id, trajs, self.policy.version, time.time() - t0)
+        meta = {"gen_s": round(gen_s, 2), "env_s": round(env_s, 2), "slow": slow}
+        if self.guide and task.solution and not any(t.success for t in trajs):
+            g = self.guided_trajectory(task)
+            if g is not None:
+                trajs.append(g)
+                meta["guided"] = True
+        return Group(task.id, trajs, self.policy.version, time.time() - t0, meta)
+
+    def guided_trajectory(self, task: Task) -> Trajectory | None:
+        """Off-policy guidance (LUFFY, Yan et al. 2025, arXiv:2504.14945): when every on-policy rollout
+        in a group fails, add the task's reference solution as one extra group member. It is executed in a
+        real sandbox and scored by the same verifier and shaping as on-policy samples, so it only gets a
+        positive advantage if it actually solves the task. Completions are the exact token ids of the
+        canonical action text after the policy's prefilled prefix, so logprobs are recomputed consistently."""
+        from ..schema import Action
+        from ..env.textio import render_action
+        steps = task.max_steps
+        sol = [a for a in task.solution if a.get("type") != "read_file"][: max(1, steps)]
+        if not sol:
+            return None
+        env = CodingEnv(task, sandbox=self.sandbox_factory() if self.sandbox_factory else None)
+        try:
+            ob = env.reset()[0]
+            turns, ret, info, proc, solved = [], 0.0, {}, 0.0, [False]
+            prev = [tuple(env.sb.list_files())]
+            for k, ad in enumerate(sol):
+                a = Action.from_dict(ad)
+                text = render_action(a)
+                prefix = self.policy.action_prefix or ""
+                if not text.startswith(prefix):
+                    return None
+                comp = self.policy.tok(text[len(prefix):], add_special_tokens=False)["input_ids"]
+                # no EOS: on-policy samples end at the "</action>" stop string, so the expert sample does too
+                pids = self.policy.prompt_ids(render_observation(ob, include_spec=False))
+                turns.append(Turn(pids, comp, text, True, False))
+                ob, r, term, trunc, info = env.step(a)
+                ret += r
+                if term or trunc:
+                    break
+                proc += _process_bonus(env, solved, prev, 0, self.process_solved, self.process_delta)
+            if not env.done:  # ran out of reference actions before the episode ended: verify now
+                ob, r, term, trunc, info = env.step(Action(type="submit"))
+                ret += r
+        finally:
+            env.close()
+        return Trajectory(task.id, turns, ret, bool(info.get("success")),
+                          reward=ret + self.format_reward * 1.0 + proc, steps=len(turns), guided=True)
 
 
 

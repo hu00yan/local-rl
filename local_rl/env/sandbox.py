@@ -18,7 +18,15 @@ import tempfile
 import uuid
 from dataclasses import dataclass
 
-SAFE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TERM")
+SAFE_ENV_KEYS = ("PATH", "LANG", "LC_ALL")
+
+# Non-interactive defaults for a headless agent shell. Without these, `git commit` (no -m) tries to
+# spawn an editor and `git commit -m` fails on a missing identity -- a real dev box has both configured.
+HEADLESS_ENV = {
+    "TERM": "dumb", "PAGER": "cat", "GIT_PAGER": "cat", "EDITOR": "true", "VISUAL": "true", "GIT_EDITOR": "true",
+    "GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "agent", "GIT_AUTHOR_EMAIL": "agent@localhost",
+    "GIT_COMMITTER_NAME": "agent", "GIT_COMMITTER_EMAIL": "agent@localhost", "PIP_NO_INPUT": "1",
+}
 
 
 @dataclass
@@ -28,11 +36,18 @@ class ExecResult:
     timed_out: bool = False
 
 
-def _limits(cpu_s: int, mem_mb: int):
+def _limits(cpu_s: int, mem_mb: int, nproc: int = 0):
     def fn():
         try:
             import resource
             resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s))
+            if nproc:
+                try:
+                    soft, hard = resource.getrlimit(resource.RLIMIT_NPROC)
+                    cap = nproc if hard == resource.RLIM_INFINITY else min(nproc, hard)
+                    resource.setrlimit(resource.RLIMIT_NPROC, (cap, hard))
+                except (ValueError, OSError):
+                    pass
             resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
             try:
                 resource.setrlimit(resource.RLIMIT_AS, (mem_mb << 20, mem_mb << 20))
@@ -47,8 +62,10 @@ def _limits(cpu_s: int, mem_mb: int):
 class SubprocessSandbox:
     kind = "subprocess"
 
-    def __init__(self, timeout_s: float = 20, max_output: int = 20000, cpu_s: int = 30, mem_mb: int = 2048):
+    def __init__(self, timeout_s: float = 20, max_output: int = 20000, cpu_s: int = 30, mem_mb: int = 2048,
+                 nproc: int = 0):
         self.timeout_s, self.max_output, self.cpu_s, self.mem_mb = timeout_s, max_output, cpu_s, mem_mb
+        self.nproc = nproc  # RLIMIT_NPROC is per-uid, so 0 (off) by default; the process-group kill is the real guard
         self.root: str | None = None
 
     def reset(self, files: dict[str, str] | None = None) -> str:
@@ -87,20 +104,45 @@ class SubprocessSandbox:
 
     def env(self) -> dict[str, str]:
         e = {k: os.environ[k] for k in SAFE_ENV_KEYS if k in os.environ}
+        e.update(HEADLESS_ENV)
         e.update(HOME=os.path.join(self.root or "/tmp", ".home"), PYTHONDONTWRITEBYTECODE="1", LOCALRL_SANDBOX="1")
         return e
 
     def exec(self, command: str, timeout_s: float | None = None) -> ExecResult:
+        """Run in its own session; on timeout kill the WHOLE process group, not just bash.
+
+        subprocess.run(timeout=) only kills the direct child: background jobs (`cmd &`), pipelines and
+        editors survive as orphans, keep burning CPU (up to RLIMIT_CPU each) and, if they hold the
+        stdout pipe, make the post-kill read block until they exit."""
         assert self.root, "call reset() first"
+        import signal
+        to_s = timeout_s or self.timeout_s
+        p = subprocess.Popen(["bash", "-c", command], cwd=self.root, env=self.env(), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             preexec_fn=_limits(self.cpu_s, self.mem_mb, self.nproc) if os.name == "posix" else None)
+        to = False
         try:
-            p = subprocess.run(["bash", "-c", command], cwd=self.root, env=self.env(), stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout_s or self.timeout_s,
-                               preexec_fn=_limits(self.cpu_s, self.mem_mb) if os.name == "posix" else None)
-            out = p.stdout.decode("utf-8", errors="replace")
-            code, to = p.returncode, False
-        except subprocess.TimeoutExpired as ex:
-            out = (ex.stdout or b"").decode("utf-8", errors="replace") + "\n[timeout]"
-            code, to = 124, True
+            raw, _ = p.communicate(timeout=to_s)
+        except subprocess.TimeoutExpired:
+            to = True
+            raw = b""
+        finally:
+            # Always reap the group: also catches `cmd &` that outlives a bash that exited cleanly.
+            if os.name == "posix":
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        if to:
+            try:
+                raw, _ = p.communicate(timeout=2)
+            except subprocess.TimeoutExpired:  # a grandchild in another group still holds the pipe
+                p.kill()
+                raw = b""
+            raw = (raw or b"") + b"\n[timeout]"
+        p.wait()
+        out = raw.decode("utf-8", errors="replace")
+        code = 124 if to else p.returncode
         if len(out) > self.max_output:
             out = out[: self.max_output] + "\n[...output truncated]"
         return ExecResult(code, out, to)
