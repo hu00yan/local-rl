@@ -24,7 +24,7 @@ import torch  # noqa: E402
 
 from local_rl.algos.grpo import GRPOConfig, GRPOTrainer, _peak_rss_mb, sequence_logprobs  # noqa: E402
 from local_rl.env import CodingEnv  # noqa: E402
-from local_rl.env.tasks import ALL_TASKS, CURRICULUM, TASKS  # noqa: E402
+from local_rl.env.tasks import ALL_TASKS, CURRICULUM, HELDOUT, TASKS, generate_tasks  # noqa: E402
 from local_rl.env.textio import parse_action_strict, render_observation  # noqa: E402
 from local_rl.llm import LLMPolicy, load_model, set_seed  # noqa: E402
 from local_rl.schema import Action  # noqa: E402
@@ -115,6 +115,13 @@ def main(argv=None):
     p.add_argument("--guide", action="store_true", help="LUFFY-style reference trajectory for all-fail groups")
     p.add_argument("--guide-coef", type=float, default=0.5, help="advantage scale for the reference trajectory")
     p.add_argument("--guide-shaping", type=float, default=0.0, help="LUFFY shaping gamma for reference tokens (e.g. 0.1)")
+    p.add_argument("--sampler", default="uniform", choices=["uniform", "frontier"])
+    p.add_argument("--frontier-floor", type=float, default=0.15)
+    p.add_argument("--gate-set", default="", help="e.g. generated@11x10: hidden gate tasks (never trained on); "
+                   "enables accept/rollback every --gate-every iters")
+    p.add_argument("--gate-every", type=int, default=6)
+    p.add_argument("--gate-max-lost", type=int, default=1)
+    p.add_argument("--gate-patience", type=int, default=3)
     for _n in ("repeat-penalty", "trunc-penalty", "submit-bonus", "undo-penalty"):
         p.add_argument(f"--{_n}", type=float, default=0.0)
     p.add_argument("--clip-eps-high", type=float, default=0.0, help="DAPO clip-higher upper bound (e.g. 0.28); 0 = symmetric")
@@ -167,6 +174,7 @@ def main(argv=None):
         cfg.micro_batch = a.micro_batch
     cfg.guide_shaping = a.guide_shaping
     cfg.clip_eps_high = a.clip_eps_high
+    cfg.sampler, cfg.frontier_floor = a.sampler, a.frontier_floor
     cfg.repeat_penalty, cfg.trunc_penalty = a.repeat_penalty, a.trunc_penalty
     cfg.submit_bonus, cfg.undo_penalty = a.submit_bonus, a.undo_penalty
     cfg.pad_to, cfg.pad_prompt_to = a.pad_to, a.pad_prompt_to
@@ -194,6 +202,20 @@ def main(argv=None):
         print(f"[eval {tag}] success={e['success']:.2f} format={e['format_rate']:.2f} {e['per_task']} ({e['eval_s']}s)")
 
     do_eval("before")
+    gate = None
+    gate_tasks = []
+    if a.gate_set:
+        from local_rl.algos.gate import Gate
+        seed_s, n_s = a.gate_set.split("@", 1)[1].split("x")
+        gate_tasks = list(generate_tasks(int(n_s), int(seed_s)).values())
+        banned = set(ALL_TASKS) | set(HELDOUT) | {t.id for t in tasks}
+        assert not banned & {t.id for t in gate_tasks}, "gate tasks must be disjoint from train/heldout"
+
+        def gate_eval():
+            return evaluate(model, tok, gate_tasks, cfg.max_new_tokens, cfg.max_steps)
+        base = gate_eval()
+        gate = Gate(tr, base, max_lost=a.gate_max_lost, patience=a.gate_patience)
+        print(f"[gate] baseline {base['success']:.2f} {base['per_task']}")
     t_train = time.time()
     for _ in range(a.iters):
         if a.max_train_s and (time.time() - t_train) >= a.max_train_s:
@@ -205,11 +227,25 @@ def main(argv=None):
               f"tok={m['tokens_generated']} roll={m['rollout_s']}s learn={m['learn_s']}s peak_rss={m['peak_rss_mb']}MB "
               f"mfu_gen={m.get('mfu_generate', 0):.4f} mfu_learn={m.get('mfu_learn', 0):.4f} "
               f"mfu_iter={m.get('mfu_iter_wall', 0):.4f} tok/s_gen={m.get('tok_s_generate', 0):.1f}")
+        if gate and tr.step % a.gate_every == 0:
+            cand = gate_eval()
+            ok = gate.step(cand)
+            rec = gate.log[-1]
+            with open(os.path.join(a.out, "gate.jsonl"), "a") as f:
+                f.write(json.dumps({**rec, "per_task": cand["per_task"]}) + "\n")
+            print(f"[gate step{tr.step}] {'ACCEPT' if ok else 'REJECT+rollback'}: {rec['why']} "
+                  f"(cand {rec['cand']:.2f} vs {rec['base']:.2f}; rejects={gate.rejects}/{gate.patience})")
+            if gate.exhausted:
+                print("[gate] patience exhausted; stopping at last accepted state")
+                break
         if a.eval_every and tr.step % a.eval_every == 0:
             do_eval(f"step{tr.step}")
         if a.save_every and tr.step % a.save_every == 0:
             tr.save(os.path.join(a.out, f"ckpt-{tr.step}"))
     train_s = time.time() - t_train
+    if gate:
+        gate.revert_to_best()  # the saved/evaluated policy is always the last ACCEPTED state
+        print(f"[gate] final = last accepted state; accepted {sum(r['accepted'] for r in gate.log)}/{len(gate.log)}")
     if a.dry_run:  # make sure a real gradient step happens even if every group had equal rewards
         groups = tr.last_groups
         for g in groups:

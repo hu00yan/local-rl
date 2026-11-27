@@ -52,6 +52,9 @@ class GRPOConfig:
     format_reward: float = 0.1
     process_solved: float = 0.0     # mid-episode verifier pass (format-agnostic)
     process_delta: float = 0.0      # workspace file-set changed (format-agnostic)
+    sampler: str = "uniform"        # "frontier": favour tasks whose EMA success is neither 0 nor 1 (DAPO dynamic sampling)
+    frontier_floor: float = 0.15    # sampling weight floor for solved/unsolved tasks (never starve a task)
+    frontier_ema: float = 0.5       # EMA step for per-task on-policy success
     repeat_penalty: float = 0.0     # per consecutive identical non-submit action (loop breaker)
     trunc_penalty: float = 0.0      # per generation that hit max_new_tokens without closing
     submit_bonus: float = 0.0       # clean finish: model submits and the verifier passes
@@ -193,13 +196,27 @@ class GRPOTrainer(Algorithm):
         self.rng = random.Random(self.cfg.seed)
         self.step = 0
         self.history: list[dict] = []
+        self.task_p: dict[str, float] = {}  # EMA on-policy success per task id (frontier sampler)
         self.log_path = log_path
 
     # ---- rollout side -------------------------------------------------------------------
+    def _choose(self, k: int) -> list[Task]:
+        if self.cfg.sampler != "frontier":
+            return self.rng.sample(self.tasks, k)
+        w = [frontier_weight(self.task_p.get(t.id), self.cfg.frontier_floor) for t in self.tasks]
+        keys = [(self.rng.random() ** (1.0 / wi), i) for i, wi in enumerate(w)]  # weighted sampling w/o replacement
+        return [self.tasks[i] for _, i in sorted(keys, reverse=True)[:k]]
+
     def produce(self) -> list[Group]:
         k = min(self.cfg.groups_per_iter, len(self.tasks))
-        chosen = self.rng.sample(self.tasks, k)
+        chosen = self._choose(k)
         groups = [self.worker.rollout_group(t) for t in chosen]
+        for g in groups:
+            on = [t.success for t in g.trajs if not t.guided]
+            if on:
+                old = self.task_p.get(g.task_id)
+                x = sum(on) / len(on)
+                self.task_p[g.task_id] = x if old is None else (1 - self.cfg.frontier_ema) * old + self.cfg.frontier_ema * x
         for g in groups:
             self.queue.put(g)
         return groups
@@ -329,7 +346,8 @@ class GRPOTrainer(Algorithm):
         self.model.save_pretrained(os.path.join(path, "adapter"))
         torch.save({"opt": self.opt.state_dict(), "step": self.step, "version": self.policy.version,
                     "cfg": asdict(self.cfg), "rng": self.rng.getstate(), "torch_rng": torch.get_rng_state(),
-                    "py_rng": random.getstate(), "history": self.history}, os.path.join(path, "trainer_state.pt"))
+                    "py_rng": random.getstate(), "history": self.history, "task_p": self.task_p},
+                   os.path.join(path, "trainer_state.pt"))
         return path
 
     def load(self, path: str) -> None:
@@ -340,12 +358,21 @@ class GRPOTrainer(Algorithm):
         s = torch.load(os.path.join(path, "trainer_state.pt"), weights_only=False)
         self.opt.load_state_dict(s["opt"])
         self.step, self.policy.version, self.history = s["step"], s["version"], s["history"]
+        self.task_p = dict(s.get("task_p", {}))
         self.rng.setstate(s["rng"])
         torch.set_rng_state(s["torch_rng"])
         random.setstate(s["py_rng"])
 
     def state_dict(self):
         return {"step": self.step, "version": self.policy.version}
+
+
+def frontier_weight(p: float | None, floor: float = 0.15) -> float:
+    """Unseen tasks and p=0.5 tasks get weight 1; fully solved / never solved fall to `floor` (not 0: a task the
+    policy cannot solve can still be rescued by guidance, and a solved one can regress)."""
+    if p is None:
+        return 1.0
+    return max(4.0 * p * (1.0 - p), floor)
 
 
 def _trim_memory() -> None:

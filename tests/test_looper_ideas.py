@@ -94,3 +94,68 @@ def test_repeat_and_truncation_penalties():
     trunc = _run(_Script([_a("true"), SUBMIT], truncated=True), trunc_penalty=0.25)
     trunc0 = _run(_Script([_a("true"), SUBMIT], truncated=True))
     assert abs(trunc.reward - trunc0.reward + 0.5) < 1e-9
+
+
+# ---- gate + frontier sampler ----
+from local_rl.algos.gate import Gate, decide  # noqa: E402
+from local_rl.algos.grpo import frontier_weight  # noqa: E402
+
+
+def _ev(vals, fmt=0.9):
+    return {"per_task": {f"t{i}": v for i, v in enumerate(vals)}, "format_rate": fmt, "success": sum(vals) / len(vals)}
+
+
+def test_gate_rule():
+    cur = _ev([1, 1, 0, 0])
+    assert decide(cur, _ev([1, 1, 1, 0]))[0]                       # strict gain
+    assert not decide(cur, _ev([0, 0, 1, 1]))[0]                   # same total, lost 2 solved tasks
+    assert decide(cur, _ev([1, 0, 1, 0]))[0]                       # tie, lost 1 (<= max_lost), format fine
+    assert not decide(cur, _ev([1, 0, 1, 0], fmt=0.5))[0]          # tie with format collapse
+    assert not decide(cur, _ev([1, 0, 0, 0]))[0]                   # plain regression
+    assert not decide(cur, _ev([0, 0, 1, 1, ][:4]), )[0]
+
+
+def test_gate_rolls_back_weights_and_optimizer():
+    class T:
+        pass
+    t = T()
+    t.params = [torch.nn.Parameter(torch.ones(3))]
+    t.opt = torch.optim.AdamW(t.params, lr=0.1)
+    t.step = 0
+    g = Gate(t, _ev([1, 0]), max_lost=0, patience=2)
+    t.params[0].grad = torch.ones(3)
+    t.opt.step()
+    t.step = 1
+    moved = t.params[0].detach().clone()
+    assert not torch.equal(moved, torch.ones(3))
+    assert g.step(_ev([0, 0])) is False and not g.exhausted      # regression -> rollback
+    assert torch.equal(t.params[0].detach(), torch.ones(3))
+    assert t.opt.state_dict()["state"] == {}                     # Adam moments rolled back too
+    t.opt.step()
+    assert g.step(_ev([1, 1])) is True                           # gain -> accepted and becomes new baseline
+    kept = t.params[0].detach().clone()
+    assert g.step(_ev([0, 0])) is False
+    assert g.step(_ev([0, 0])) is False and g.exhausted
+    g.revert_to_best()
+    assert torch.equal(t.params[0].detach(), kept)
+
+
+def test_frontier_weights():
+    assert frontier_weight(None) == 1.0 and frontier_weight(0.5) == 1.0
+    assert frontier_weight(0.0) == frontier_weight(1.0) == 0.15
+    assert frontier_weight(0.25) == 0.75
+
+
+def test_frontier_sampler_prefers_uncertain_tasks_but_never_starves():
+    import random
+    from types import SimpleNamespace
+    from local_rl.algos.grpo import GRPOConfig, GRPOTrainer
+    tasks = [SimpleNamespace(id=f"t{i}") for i in range(4)]
+    st = SimpleNamespace(cfg=GRPOConfig(sampler="frontier"), rng=random.Random(0), tasks=tasks,
+                         task_p={"t0": 1.0, "t1": 0.0, "t2": 0.5})  # t3 unseen
+    counts = {t.id: 0 for t in tasks}
+    for _ in range(2000):
+        for t in GRPOTrainer._choose(st, 2):
+            counts[t.id] += 1
+    assert counts["t2"] > counts["t0"] * 2 and counts["t3"] > counts["t1"] * 2
+    assert min(counts.values()) > 100
