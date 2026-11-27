@@ -54,6 +54,7 @@ class GRPOConfig:
     cmd_timeout_s: float = 5.0        # per bash action during training rollouts (P1 run saw 20s timeouts stall iters)
     guide: bool = False               # LUFFY-style off-policy reference trajectory for all-fail groups
     guide_coef: float = 0.5           # scale on the reference's advantage
+    guide_shaping: float = 0.0        # >0: LUFFY policy shaping gamma for reference tokens (0 = plain ratio)
     grad_ckpt: bool = False           # activation checkpointing in the learner (peak-RSS control on CPU)
     trim_memory: bool = True          # gc + glibc malloc_trim after every iteration (RSS creep control)
     seed: int = 0
@@ -79,7 +80,8 @@ def compute_advantages(rewards: list[float], mode: str = "dr_grpo", eps: float =
 
 def policy_loss(logp: torch.Tensor, old_logp: torch.Tensor, adv: torch.Tensor, mask: torch.Tensor,
                 clip_eps: float, loss_type: str, norm_const: float, ref_logp: torch.Tensor | None = None,
-                beta: float = 0.0) -> tuple[torch.Tensor, dict]:
+                beta: float = 0.0, offp: torch.Tensor | None = None,
+                shaping_gamma: float = 0.0) -> tuple[torch.Tensor, dict]:
     """logp/old_logp/mask: [B, T]; adv: [B]. Returns (loss, stats). Loss is already scaled so that
     summing over micro-batches gives the full-batch loss (for dr_grpo, norm_const = N_samples*max_new_tokens;
     for grpo, norm_const = N_samples)."""
@@ -87,6 +89,15 @@ def policy_loss(logp: torch.Tensor, old_logp: torch.Tensor, adv: torch.Tensor, m
     a = adv.unsqueeze(1)
     unclipped, clipped = ratio * a, torch.clamp(ratio, 1 - clip_eps, 1 + clip_eps) * a
     per_tok = -torch.min(unclipped, clipped)
+    if offp is not None and bool(offp.any()):
+        # Off-policy (reference) rows, LUFFY policy shaping: objective f(pi) * A with f(x) = x / (x + gamma),
+        # no clipping. d f / d logpi = gamma*pi/(pi+gamma)^2 <= 1/4, so tokens the policy finds very unlikely
+        # get a small gradient instead of the unbounded grad(log pi) of plain SFT-on-reference, which blew
+        # up grad norms (3.9-5.2 pre-clip) and collapsed format in cpu-guided-v2.
+        p = torch.exp(logp)
+        g = shaping_gamma if shaping_gamma > 0 else 0.1
+        shaped = -(p / (p + g)) * a
+        per_tok = torch.where(offp.unsqueeze(1), shaped, per_tok)
     if ref_logp is not None and beta > 0:
         d = ref_logp - logp
         per_tok = per_tok + beta * (torch.exp(d) - d - 1)  # k3 KL estimator
@@ -191,7 +202,8 @@ class GRPOTrainer(Algorithm):
                     continue  # zero-advantage samples contribute nothing; skip the compute
                 for turn in t.turns:
                     if turn.completion_ids:
-                        samples.append({"prompt_ids": turn.prompt_ids, "completion_ids": turn.completion_ids, "adv": a})
+                        samples.append({"prompt_ids": turn.prompt_ids, "completion_ids": turn.completion_ids, "adv": a,
+                                        "offp": t.guided})
         stats = {"reward_mean": sum(rewards_all) / max(1, len(rewards_all)),
                  "success_rate": sum(succ) / max(1, len(succ)),
                  "format_rate": sum(tu.format_ok for g in groups for t in g.trajs if not t.guided for tu in t.turns)
@@ -229,8 +241,9 @@ class GRPOTrainer(Algorithm):
             for j, mb in enumerate(mbs):
                 logp, mask = sequence_logprobs(self.model, mb, pad, self.policy.temperature)
                 adv = torch.tensor([s["adv"] for s in mb], dtype=logp.dtype, device=logp.device)
+                offp = torch.tensor([bool(s.get("offp")) and cfg.guide_shaping > 0 for s in mb], device=logp.device)
                 loss, st = policy_loss(logp, olds[j], adv, mask, cfg.clip_eps, cfg.loss, norm,
-                                       refs[j] if refs else None, cfg.beta)
+                                       refs[j] if refs else None, cfg.beta, offp, cfg.guide_shaping)
                 loss.backward()
                 total_loss += float(loss.detach())
                 clipfracs.append(st["clipfrac"])

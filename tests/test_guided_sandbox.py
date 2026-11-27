@@ -99,3 +99,18 @@ def test_non_string_write_content_is_an_error_not_a_crash():
         assert obs.exit_code == 1 and r < 0
     finally:
         env.close()
+
+
+def test_luffy_shaping_bounds_reference_gradient():
+    import torch
+    from local_rl.algos.grpo import policy_loss
+    logp = torch.log(torch.tensor([[1e-4, 0.5]])).requires_grad_(True)
+    mask = torch.ones(1, 2)
+    adv = torch.tensor([1.0])
+    plain, _ = policy_loss(logp, logp.detach(), adv, mask, 0.2, "dr_grpo", 1.0)
+    g_plain, = torch.autograd.grad(plain, logp)
+    shaped, _ = policy_loss(logp, logp.detach(), adv, mask, 0.2, "dr_grpo", 1.0,
+                            offp=torch.tensor([True]), shaping_gamma=0.1)
+    g_shaped, = torch.autograd.grad(shaped, logp)
+    assert g_plain.abs().tolist()[0] == [1.0, 1.0]
+    assert g_shaped.abs().max() <= 0.25 + 1e-6 and g_shaped[0, 0].abs() < 1e-2
