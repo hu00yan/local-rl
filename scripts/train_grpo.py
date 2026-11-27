@@ -115,6 +115,8 @@ def main(argv=None):
     p.add_argument("--guide", action="store_true", help="LUFFY-style reference trajectory for all-fail groups")
     p.add_argument("--guide-coef", type=float, default=0.5, help="advantage scale for the reference trajectory")
     p.add_argument("--guide-shaping", type=float, default=0.0, help="LUFFY shaping gamma for reference tokens (e.g. 0.1)")
+    for _n in ("repeat-penalty", "trunc-penalty", "submit-bonus", "undo-penalty"):
+        p.add_argument(f"--{_n}", type=float, default=0.0)
     p.add_argument("--clip-eps-high", type=float, default=0.0, help="DAPO clip-higher upper bound (e.g. 0.28); 0 = symmetric")
     p.add_argument("--grad-ckpt", action="store_true", help="activation checkpointing in the learner")
     p.add_argument("--micro-batch", type=int, help="override preset micro_batch")
@@ -165,6 +167,8 @@ def main(argv=None):
         cfg.micro_batch = a.micro_batch
     cfg.guide_shaping = a.guide_shaping
     cfg.clip_eps_high = a.clip_eps_high
+    cfg.repeat_penalty, cfg.trunc_penalty = a.repeat_penalty, a.trunc_penalty
+    cfg.submit_bonus, cfg.undo_penalty = a.submit_bonus, a.undo_penalty
     cfg.pad_to, cfg.pad_prompt_to = a.pad_to, a.pad_prompt_to
     cfg.guide, cfg.guide_coef, cfg.grad_ckpt, cfg.trim_memory = a.guide, a.guide_coef, a.grad_ckpt, not a.no_trim
     pol = LLMPolicy(model, tok, max_new_tokens=cfg.max_new_tokens, temperature=cfgd["temperature"])

@@ -52,6 +52,10 @@ class GRPOConfig:
     format_reward: float = 0.1
     process_solved: float = 0.0     # mid-episode verifier pass (format-agnostic)
     process_delta: float = 0.0      # workspace file-set changed (format-agnostic)
+    repeat_penalty: float = 0.0     # per consecutive identical non-submit action (loop breaker)
+    trunc_penalty: float = 0.0      # per generation that hit max_new_tokens without closing
+    submit_bonus: float = 0.0       # clean finish: model submits and the verifier passes
+    undo_penalty: float = 0.0       # verifier passed mid-episode but final state fails (undid its work)
     max_staleness: int = 1
     cmd_timeout_s: float = 5.0        # per bash action during training rollouts (P1 run saw 20s timeouts stall iters)
     guide: bool = False               # LUFFY-style off-policy reference trajectory for all-fail groups
@@ -175,7 +179,9 @@ class GRPOTrainer(Algorithm):
         self.worker = RolloutWorker(policy, self.cfg.group_size, self.cfg.max_steps, self.cfg.format_reward,
                                     sandbox_factory=lambda: SubprocessSandbox(timeout_s=self.cfg.cmd_timeout_s),
                                     process_solved=self.cfg.process_solved, process_delta=self.cfg.process_delta,
-                                    guide=self.cfg.guide)
+                                    guide=self.cfg.guide, repeat_penalty=self.cfg.repeat_penalty,
+                                    trunc_penalty=self.cfg.trunc_penalty, submit_bonus=self.cfg.submit_bonus,
+                                    undo_penalty=self.cfg.undo_penalty)
         if self.cfg.pad_prompt_to:
             self.policy.pad_prompt_to = self.cfg.pad_prompt_to
         if self.cfg.grad_ckpt:

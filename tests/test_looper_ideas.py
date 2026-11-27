@@ -28,3 +28,69 @@ def test_paired_compare_counts_and_significance():
     assert same["delta"] == 0 and same["p_one_sided"] == 1.0
     swap = paired_compare([1, 0], [0, 1], n_boot=500, n_perm=500)
     assert swap["fixed"] == 1 and swap["broken"] == 1 and swap["p_one_sided"] == 1.0
+
+
+# ---- reward hygiene (repetition / truncation / clean finish / undo) ----
+from local_rl.algos.rollout import RolloutWorker  # noqa: E402
+from local_rl.env.sandbox import SubprocessSandbox  # noqa: E402
+from local_rl.env.tasks import ALL_TASKS  # noqa: E402
+from local_rl.llm.policy import GenOutput  # noqa: E402
+
+
+class _Tok:
+    eos_token_id = 0
+
+
+class _Script:
+    version = 0
+    action_prefix = '<action>{"type": "'
+    tok = _Tok()
+
+    def __init__(self, texts, truncated=False):
+        self.texts, self.k, self.truncated = texts, 0, truncated
+
+    def prompt_ids(self, text):
+        return [1]
+
+    def generate_batch(self, prompts):
+        t = self.texts[min(self.k, len(self.texts) - 1)]
+        self.k += 1
+        return [GenOutput([1], [2], t, {"truncated": self.truncated}) for _ in prompts]
+
+
+def _a(cmd):
+    return '<action>{"type": "bash", "command": "%s"}</action>' % cmd
+
+
+SUBMIT = '<action>{"type": "submit"}</action>'
+
+
+def _run(policy, **kw):
+    w = RolloutWorker(policy, group_size=1, max_steps=4, format_reward=0.0,
+                      sandbox_factory=lambda: SubprocessSandbox(timeout_s=5), **kw)
+    return w.rollout_group(ALL_TASKS["touch_done"]).trajs[0]
+
+
+def test_clean_submit_beats_timing_out_and_beats_undoing():
+    # the env itself charges a small per-step cost, so compare against the same run without the option
+    clean = _run(_Script([_a("touch done.txt"), SUBMIT]), submit_bonus=0.2, undo_penalty=0.3)
+    clean0 = _run(_Script([_a("touch done.txt"), SUBMIT]))
+    sloppy = _run(_Script([_a("touch done.txt"), _a("true"), _a("true")]), submit_bonus=0.2)
+    sloppy0 = _run(_Script([_a("touch done.txt"), _a("true"), _a("true")]))
+    undone = _run(_Script([_a("touch done.txt"), _a("rm done.txt"), _a("true")]), undo_penalty=0.3)
+    undone0 = _run(_Script([_a("touch done.txt"), _a("rm done.txt"), _a("true")]))
+    assert clean.success and sloppy.success and not undone.success
+    assert abs(clean.reward - clean0.reward - 0.2) < 1e-9          # bonus only for the clean finish
+    assert sloppy.reward == sloppy0.reward                          # timing out gets no bonus
+    assert abs(undone.reward - undone0.reward + 0.3) < 1e-9         # solved, then undid it
+
+
+def test_repeat_and_truncation_penalties():
+    rep = _run(_Script([_a("true")] * 4), repeat_penalty=0.1)       # 2 repeats within max_steps=3
+    rep0 = _run(_Script([_a("true")] * 4))
+    assert abs(rep.reward - rep0.reward + 0.2) < 1e-9
+    seq = [_a("true"), _a("echo 1"), _a("true")]
+    assert _run(_Script(seq), repeat_penalty=0.1).reward == _run(_Script(seq)).reward
+    trunc = _run(_Script([_a("true"), SUBMIT], truncated=True), trunc_penalty=0.25)
+    trunc0 = _run(_Script([_a("true"), SUBMIT], truncated=True))
+    assert abs(trunc.reward - trunc0.reward + 0.5) < 1e-9

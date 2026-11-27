@@ -9,6 +9,7 @@ RolloutQueue   : bounded queue between workers and the learner; tags each group 
 """
 from __future__ import annotations
 
+import json
 import queue
 import time
 from dataclasses import dataclass, field
@@ -25,6 +26,7 @@ class Turn:
     text: str
     format_ok: bool
     truncated: bool = False
+    submitted: bool = False      # the action was `submit`
 
 
 @dataclass
@@ -50,7 +52,8 @@ class Group:
 class RolloutWorker:
     def __init__(self, policy, group_size: int = 4, max_steps: int | None = None, format_reward: float = 0.1,
                  sandbox_factory=None, process_solved: float = 0.0, process_delta: float = 0.0,
-                 slow_s: float = 10.0, guide: bool = False):
+                 slow_s: float = 10.0, guide: bool = False, repeat_penalty: float = 0.0,
+                 trunc_penalty: float = 0.0, submit_bonus: float = 0.0, undo_penalty: float = 0.0):
         self.policy, self.G, self.max_steps = policy, group_size, max_steps
         self.format_reward = format_reward
         self.process_solved = process_solved  # format-agnostic: mid-episode verifier already passes
@@ -58,6 +61,11 @@ class RolloutWorker:
         self.sandbox_factory = sandbox_factory
         self.slow_s = slow_s  # steps slower than this are recorded in Group.meta["slow"] (stall forensics)
         self.guide = guide    # off-policy expert guidance when the whole group fails (see guided_trajectory)
+        # RSI-Loopers-style hygiene: it only counts a win if the answer finished cleanly and did not loop.
+        self.repeat_penalty = repeat_penalty  # per consecutive repeat of the identical non-submit action
+        self.trunc_penalty = trunc_penalty    # per turn that hit max_new_tokens without closing the action
+        self.submit_bonus = submit_bonus      # clean finish: the model itself submits and the verifier passes
+        self.undo_penalty = undo_penalty      # verifier passed mid-episode but the final state fails
 
     def rollout_group(self, task: Task) -> Group:
         t0 = time.time()
@@ -70,6 +78,8 @@ class RolloutWorker:
         proc = [0.0] * self.G
         solved = [False] * self.G
         prev_files = [tuple(e.sb.list_files()) for e in envs]
+        last_key: list[str | None] = [None] * self.G
+        hygiene = [0.0] * self.G
         infos: list[dict] = [{} for _ in envs]
         active = list(range(self.G))
         gen_s = env_s = 0.0
@@ -86,13 +96,17 @@ class RolloutWorker:
                 still = []
                 for i, g in zip(active, outs):
                     action, ok = parse_action_strict(g.text)
-                    turns[i].append(Turn(g.prompt_ids, g.completion_ids, g.text, ok, g.meta.get("truncated", False)))
+                    turns[i].append(Turn(g.prompt_ids, g.completion_ids, g.text, ok, g.meta.get("truncated", False),
+                                         action.type == "submit"))
                     te = time.time()
                     obs[i], r, term, trunc, info = envs[i].step(action)
                     rets[i] += r
+                    hygiene[i] += _hygiene(action, turns[i][-1].truncated, last_key, i,
+                                           self.repeat_penalty, self.trunc_penalty)
                     if not (term or trunc):
                         proc[i] += _process_bonus(envs[i], solved, prev_files, i,
-                                                  self.process_solved, self.process_delta)
+                                                  self.process_solved, self.process_delta,
+                                                  track_solved=bool(self.undo_penalty))
                         still.append(i)
                     else:
                         infos[i] = info
@@ -107,8 +121,10 @@ class RolloutWorker:
         trajs = []
         for i in range(self.G):
             fmt = sum(t.format_ok for t in turns[i]) / max(1, len(turns[i]))
-            trajs.append(Trajectory(task.id, turns[i], rets[i], bool(infos[i].get("success")),
-                                    reward=rets[i] + self.format_reward * fmt + proc[i],
+            ok = bool(infos[i].get("success"))
+            hygiene[i] += _finish_shaping(ok, solved[i], turns[i], self.submit_bonus, self.undo_penalty)
+            trajs.append(Trajectory(task.id, turns[i], rets[i], ok,
+                                    reward=rets[i] + self.format_reward * fmt + proc[i] + hygiene[i],
                                     steps=len(turns[i])))
         meta = {"gen_s": round(gen_s, 2), "env_s": round(env_s, 2), "slow": slow}
         if self.guide and task.solution and not any(t.success for t in trajs):
@@ -160,8 +176,32 @@ class RolloutWorker:
 
 
 
+def _hygiene(action, truncated: bool, last_key: list, i: int, repeat_penalty: float,
+             trunc_penalty: float) -> float:
+    """Penalise looping (same action twice in a row) and unfinished generations."""
+    pen = 0.0
+    key = None if action.type == "submit" else json.dumps(action.to_dict(), sort_keys=True)
+    if repeat_penalty and key is not None and key == last_key[i]:
+        pen -= repeat_penalty
+    last_key[i] = key
+    if trunc_penalty and truncated:
+        pen -= trunc_penalty
+    return pen
+
+
+def _finish_shaping(success: bool, solved_mid: bool, turns: list, submit_bonus: float,
+                    undo_penalty: float) -> float:
+    submitted = bool(turns) and turns[-1].submitted
+    out = 0.0
+    if submit_bonus and success and submitted:
+        out += submit_bonus
+    if undo_penalty and solved_mid and not success:
+        out -= undo_penalty
+    return out
+
+
 def _process_bonus(env, solved: list[bool], prev_files: list[tuple], i: int,
-                   process_solved: float, process_delta: float) -> float:
+                   process_solved: float, process_delta: float, track_solved: bool = False) -> float:
     """Dense, format-agnostic progress: reward a changed workspace and a mid-episode solve.
 
     Does not look at whether the action JSON was well-formed — only at the sandbox state.
@@ -171,7 +211,7 @@ def _process_bonus(env, solved: list[bool], prev_files: list[tuple], i: int,
     if process_delta and files != prev_files[i]:
         bonus += process_delta
     prev_files[i] = files
-    if process_solved and not solved[i]:
+    if (process_solved or track_solved) and not solved[i]:
         try:
             if env.sb.exec(env.task.verify_cmd).exit_code == 0:
                 bonus += process_solved
