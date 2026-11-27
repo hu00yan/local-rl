@@ -70,7 +70,12 @@ class SubprocessSandbox:
 
     def reset(self, files: dict[str, str] | None = None) -> str:
         self.close()
-        self.root = tempfile.mkdtemp(prefix="localrl-ws-")
+        # root = <outer>/ws, with GIT_CEILING_DIRECTORIES=<outer>: git in the workspace can never discover a
+        # repo in a parent dir. Before this, an episode ran `git init` in /tmp itself (2026-11-26 23:47 CST) and
+        # later git tasks "passed" by `git add`-ing into that shared /tmp repo (see docs/guided_rl.md).
+        self._outer = tempfile.mkdtemp(prefix="localrl-")
+        self.root = os.path.join(self._outer, "ws")
+        os.makedirs(self.root)
         os.makedirs(os.path.join(self.root, ".home"), exist_ok=True)
         for rel, content in (files or {}).items():
             self.write(rel, content)
@@ -105,6 +110,8 @@ class SubprocessSandbox:
     def env(self) -> dict[str, str]:
         e = {k: os.environ[k] for k in SAFE_ENV_KEYS if k in os.environ}
         e.update(HEADLESS_ENV)
+        if getattr(self, "_outer", None):
+            e["GIT_CEILING_DIRECTORIES"] = self._outer
         e.update(HOME=os.path.join(self.root or "/tmp", ".home"), PYTHONDONTWRITEBYTECODE="1", LOCALRL_SANDBOX="1")
         return e
 
@@ -150,7 +157,9 @@ class SubprocessSandbox:
     def close(self) -> None:
         if self.root and os.path.isdir(self.root):
             shutil.rmtree(self.root, ignore_errors=True)
-        self.root = None
+        if getattr(self, "_outer", None) and os.path.isdir(self._outer):
+            shutil.rmtree(self._outer, ignore_errors=True)
+        self.root, self._outer = None, None
 
 
 class DockerSandbox(SubprocessSandbox):

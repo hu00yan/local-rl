@@ -114,3 +114,23 @@ def test_luffy_shaping_bounds_reference_gradient():
     g_shaped, = torch.autograd.grad(shaped, logp)
     assert g_plain.abs().tolist()[0] == [1.0, 1.0]
     assert g_shaped.abs().max() <= 0.25 + 1e-6 and g_shaped[0, 0].abs() < 1e-2
+
+
+def test_git_task_cannot_pass_via_a_parent_repo():
+    """Regression: a repo in a parent dir (the shared /tmp) must neither be discovered nor satisfy a verifier."""
+    import os
+    sb = SubprocessSandbox(timeout_s=5)
+    sb.reset({"README.md": "# x\n"})
+    try:
+        outer = os.path.dirname(sb.root)
+        subprocess.run("git init -q && git -c safe.directory='*' commit -q --allow-empty -m init",
+                       shell=True, cwd=outer, check=True, capture_output=True,
+                       env={**os.environ, "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@b",
+                            "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@b"})
+        r = sb.exec("git config --global --add safe.directory '*'; git add README.md; git rev-parse --show-toplevel")
+        assert r.exit_code != 0, r.output  # no repo found above the workspace
+        assert sb.exec(ALL_TASKS["git_commit"].verify_cmd).exit_code != 0
+        assert sb.exec("git init -q && git add README.md && git commit -qm init").exit_code == 0
+        assert sb.exec(ALL_TASKS["git_commit"].verify_cmd).exit_code == 0
+    finally:
+        sb.close()

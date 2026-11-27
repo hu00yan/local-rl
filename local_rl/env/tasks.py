@@ -63,7 +63,7 @@ _reg(Task(
     id="git_commit",
     prompt="Initialise a git repo here, and commit README.md with the message 'init'.",
     files={"README.md": "# toy\n"},
-    verify_cmd="git log -1 --format=%s | grep -qx init && git ls-files --error-unmatch README.md >/dev/null",
+    verify_cmd="test \"$(git rev-parse --show-toplevel 2>/dev/null)\" = \"$(pwd -P)\" && git log -1 --format=%s | grep -qx init && git ls-files --error-unmatch README.md >/dev/null",
     solution=[{"type": "bash", "command": "git init -q && git add README.md && "
                "git commit -qm init"}, {"type": "submit"}],
 ))
@@ -160,7 +160,7 @@ _hold(Task(
     id="git_first",
     prompt="Initialise a git repo here, and commit CHANGES.md with the message 'first'.",
     files={"CHANGES.md": "# changes\n"},
-    verify_cmd="git log -1 --format=%s | grep -qx first && git ls-files --error-unmatch CHANGES.md >/dev/null",
+    verify_cmd="test \"$(git rev-parse --show-toplevel 2>/dev/null)\" = \"$(pwd -P)\" && git log -1 --format=%s | grep -qx first && git ls-files --error-unmatch CHANGES.md >/dev/null",
     solution=[{"type": "bash", "command": "git init -q && git add CHANGES.md && "
                "git commit -qm first"}, {"type": "submit"}],
 ))
@@ -259,7 +259,7 @@ def generate_tasks(n: int = 10, seed: int = 0) -> dict[str, Task]:
         return Task(id=_id("git", i),
                     prompt=f"Initialise a git repo here, and commit {fname} with the message '{msg}'.",
                     files={fname: f"# g{i}\n"},
-                    verify_cmd=f"git log -1 --format=%s | grep -qx {msg} && git ls-files --error-unmatch {fname} >/dev/null",
+                    verify_cmd=f"test \"$(git rev-parse --show-toplevel 2>/dev/null)\" = \"$(pwd -P)\" && git log -1 --format=%s | grep -qx {msg} && git ls-files --error-unmatch {fname} >/dev/null",
                     solution=[{"type": "bash", "command":
                                f"git init -q && git add {fname} && "
                                f"git commit -qm {msg}"},
