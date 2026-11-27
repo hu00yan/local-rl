@@ -91,7 +91,7 @@ DockerSandbox for isolation.
   Headless env: `EDITOR/GIT_EDITOR=true`, `PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, git identity set. A real dev
   box has these, and `git commit` without `-m` now aborts at once instead of looking for an editor.
 - Instrumentation: per-group `gen_s`/`env_s` and every step over 10 s go into `metrics.jsonl` (`slow`), plus
-  `loadavg_1m`. Over v1+v2+v3 (60 iters) there were **73 slow steps, all in `generate`, 0 in env**
+  `loadavg_1m`. Over v1+v2+v3 (60 iters) there were **57 slow steps, all in `generate`, 0 in env**
   (max 49.6 s for a 48-token batch). corr(loadavg, gen_s) = 0.70 in v3, and the rollouts over 100 s
   (102–165 s) all had load 7.8–12.2 on 8 vCPU. The worst rollout was 165 s, versus 277–655 s last slice.
 - Conclusion: the evidence points to CPU oversubscription (the other jobs plus 8 torch threads), not hung
