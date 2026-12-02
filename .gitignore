@@ -9,3 +9,19 @@ recorder/macos/.build/
 runs/
 colab/job.py
 *.log
+
+# Checkpoints / large weights (never commit)
+*.safetensors
+*.bin
+*.pt
+*.ckpt
+*.gguf
+checkpoints/
+
+# Credentials / secrets (existence-checked by the remote path; never committed)
+.env
+.env.*
+*.pem
+kaggle.json
+access_token
+.kaggle/
