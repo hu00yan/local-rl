@@ -176,7 +176,7 @@ class KaggleProvider:
         detail = {"quota_rows": rows}
         if not gpu:
             return Probe("kaggle", True, "authenticated; no GPU quota row reported (unknown, will try)", "T4x2", detail=detail)
-        rem = float(gpu[0].get("remaining") or 0)
+        rem = float(re.sub(r"[^0-9.]", "", str(gpu[0].get("remaining") or "0")) or 0)  # CLI may print "30.00h"
         detail["gpu_remaining_h"] = rem
         detail["refresh_at"] = gpu[0].get("refreshAt")
         if rem < max(self.min_h, 0.0):
