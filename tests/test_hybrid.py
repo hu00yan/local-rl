@@ -262,3 +262,29 @@ def test_loop_resumes_after_crash_with_identical_result(tok, tmp_path, phase):
     strip = lambda L: [{k: v for k, v in r.items() if k != "wall_s"} for r in L]
     assert strip(loop3.log()) == strip(ref.log())
     assert len(open(run_dir / "edit_log.jsonl").read().splitlines()) == 4
+
+
+def test_nullspace_projector_annihilates_old_inputs():
+    from local_rl.hybrid.nullspace import input_projector, project_A_delta, project_lora_delta, is_lora_A
+    torch.manual_seed(0)
+    n, d, r = 40, 16, 4
+    # old inputs live in a 3-D subspace
+    basis = torch.randn(3, d)
+    X = torch.randn(n, 3) @ basis
+    P = input_projector(X, energy=0.999)
+    assert torch.linalg.norm(X @ P.T if False else X @ P) / torch.linalg.norm(X) < 1e-4
+    # a random A-update is largely cancelled on those inputs after projection
+    dA = torch.randn(r, d)
+    dA_p = project_A_delta(dA, P)
+    rel = torch.linalg.norm(dA_p @ X.T) / torch.linalg.norm(dA @ X.T)
+    assert rel < 1e-3, rel
+    # and it still moves a direction orthogonal to the old span
+    null = torch.linalg.svd(X, full_matrices=True).Vh[3:]
+    x_new = null[0]
+    assert torch.linalg.norm(dA_p @ x_new) > 0.1 * torch.linalg.norm(dA @ x_new)
+    base = {"layer.lora_A.weight": torch.zeros(r, d), "layer.lora_B.weight": torch.ones(8, r)}
+    cand = {"layer.lora_A.weight": dA.clone(), "layer.lora_B.weight": 2 * torch.ones(8, r)}
+    out = project_lora_delta(base, cand, {"layer.lora_A.weight": P})
+    assert torch.allclose(out["layer.lora_A.weight"], dA_p)
+    assert torch.equal(out["layer.lora_B.weight"], cand["layer.lora_B.weight"])  # B is not projected
+    assert is_lora_A("model.layers.0.self_attn.q_proj.lora_A.weight")
