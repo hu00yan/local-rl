@@ -191,7 +191,21 @@ class DemoSFTSource:
         if ctx.rehearsal_tasks:
             with torch.no_grad():
                 rehearsal, rstats = collect_verified(sp, ctx.rehearsal_tasks, self.rehearsal_k, ctx.max_steps, 1)
-            stats["rehearsal"] = {"tasks": len(ctx.rehearsal_tasks), "pairs": len(rehearsal)}
+            # Measured: the CPU baseline solves tasks by repeating an action until the step cap and never submits, so its own
+            # successes are verified but not *clean*. Rehearse a skill the model HAS (>=1 verified success) in clean form
+            # through the teacher; skills it does not have are not rehearsed (that would be teaching, not retention).
+            have_clean = {x["task"] for x in rehearsal}
+            re_taught = 0
+            if self.teacher is not None:
+                for t in ctx.rehearsal_tasks:
+                    if t.id not in have_clean and rstats[t.id]["success"] > 0:
+                        d = self.teacher.demos(sp, t)
+                        rehearsal += d
+                        re_taught += bool(d)
+            stats["rehearsal"] = {"tasks": len(ctx.rehearsal_tasks), "pairs": len(rehearsal), "self_clean_tasks": len(have_clean),
+                                  "teacher_rehearsed_tasks": re_taught,
+                                  "verified_but_unclean_tasks": sum(1 for t in ctx.rehearsal_tasks
+                                                                    if rstats[t.id]["success"] > 0 and t.id not in have_clean)}
         samples += rehearsal
         os.makedirs(ctx.out_dir, exist_ok=True)
         with open(os.path.join(ctx.out_dir, "demos.jsonl"), "w") as f:   # the interpretability record: exactly what was taught

@@ -17,7 +17,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-DEFAULTS = dict(out="runs/hybrid", init="", preset="cpu-0.5b", families="fixr,sortu,jsonf,repl", demo_n=3, gate_n=4,
+DEFAULTS = dict(out="runs/hybrid", init="", preset="cpu-0.5b", families="fixr,sortu,jsonf,repl", demo_n=8, gate_n=4,
                 retain_gen="11x10", k=8, epochs=8, lr=5e-5, batch=4, rehearse=True, ungated=False, rl=False, rl_iters=6,
                 seed=0, threads=4, max_steps=4, max_lost=0, min_gain=1, teacher="reference")
 
