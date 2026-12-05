@@ -82,7 +82,13 @@ def test_kaggle_probe(monkeypatch):
     assert p.available and p.detail["gpu_remaining_h"] == 20.0 and p.gpu == "T4x2"
     empty = FakeRunner({"quota": Res(0, QUOTA.replace("gpu,10.0,20.0", "gpu,30.0,0.0"))})
     p = KaggleProvider(empty, cli="kaggle").probe(CFG)
-    assert not p.available and "exhausted" in p.reason and "2026-12-06" in p.reason        # weekly quota check
+    assert not p.available and "too low" in p.reason and "2026-12-06" in p.reason        # weekly quota check
+    suffixed = FakeRunner({"quota": Res(0, "resource,used,remaining,total,refreshAt\ngpu,0.00h,30.00h,30.00h,2026-12-05T00:00:00Z\n")})
+    p = KaggleProvider(suffixed, cli="kaggle").probe(CFG, 2.0)
+    assert p.available and p.detail["gpu_remaining_h"] == 30.0
+    short = FakeRunner({"quota": Res(0, "resource,used,remaining,total,refreshAt\ngpu,28.5h,1.50h,30.00h,2026-12-06T00:00:00Z\n")})
+    p = KaggleProvider(short, cli="kaggle").probe(CFG, 2.0)
+    assert not p.available and "need 2.0h" in p.reason and p.detail["gpu_remaining_h"] == 1.5
     big = {**CFG, "preset": "gpu-32b-qlora"}
     p = KaggleProvider(ok, cli="kaggle").probe(big)
     assert not p.available and "A100" in p.reason and not ok.calls[1:]                      # too big: skipped without calling the API
@@ -104,7 +110,7 @@ class _Prov:
     def probe(self, cfg, h=1.0):
         return self._p
 
-    def run(self, job, cfg, wd):
+    def run(self, job, cfg, wd, timeout_s=None):
         self.ran += 1
         return self._o
 
@@ -186,8 +192,10 @@ def test_kaggle_run_pushes_polls_and_pulls_back(tmp_path, monkeypatch):
     r = FakeRunner({"kernels push": Res(0, "Kernel version 1 successfully pushed"), "kernels status": lambda c: Res(0, next(states)),
                     "kernels output": output})
     slept = []
-    o = KaggleProvider(r, cli="kaggle", sleep=slept.append, poll_s=7).run(str(job), CFG, str(tmp_path))
+    o = KaggleProvider(r, cli="kaggle", sleep=slept.append, poll_s=7).run(str(job), CFG, str(tmp_path), timeout_s=7200)
     assert o.started and o.rc == 0 and o.artifact == ART and len(slept) == 2 and slept[0] == 7
+    push = next(c for c in r.calls if c[1:3] == ["kernels", "push"])
+    assert push[push.index("-t") + 1] == "7200"
     meta = json.load(open(tmp_path / "kaggle-kernel" / "kernel-metadata.json"))
     assert meta["enable_gpu"] and meta["enable_internet"] and meta["machine_shape"] == "NvidiaTeslaT4" and meta["id"].startswith("alice/")
     failed = FakeRunner({"kernels push": Res(1, "403 Forbidden: phone verification required")})

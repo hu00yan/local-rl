@@ -85,15 +85,19 @@ def run_remote(cfg: dict, out_dir: str, providers: list | None = None, prefer: s
         return rep
     wd = os.path.join(out_dir, "remote")
     os.makedirs(wd, exist_ok=True)
+    timeout_s = max(60, int(float(est_hours) * 3600))
+    cfg = dict(cfg)
+    cfg["remote_wall_s"] = timeout_s          # job watchdog packs a few minutes before this hard cap
     job = build_job(cfg, os.path.join(wd, "job.py"))
     rep["job"] = job
+    rep["timeout_s"] = timeout_s
     if dry_run:
         rep.update(ok=True, dry_run=True)
         return rep
     by_name = {p.name: p for p in providers}
     for name in order:
         t0 = time.time()
-        o: RunOutcome = by_name[name].run(job["path"], cfg, wd)
+        o: RunOutcome = by_name[name].run(job["path"], cfg, wd, timeout_s=timeout_s)
         rep["attempts"].append({"backend": name, "started": o.started, "rc": o.rc, "wall_s": round(time.time() - t0, 1), **o.detail})
         if o.artifact:
             rep["ingest"] = ingest(o.artifact, out_dir)

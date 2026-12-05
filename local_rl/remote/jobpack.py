@@ -50,8 +50,25 @@ def main():
     cfgp = os.path.join(work, "config.json")
     json.dump(cfg, open(cfgp, "w"))
     t0 = time.time()
-    rc = subprocess.call([sys.executable, os.path.join(work, "scripts", "run_hybrid.py"), "--config", cfgp],
-                         cwd=work, env=dict(os.environ, PYTHONUNBUFFERED="1"))
+    wall = int(cfg.get("remote_wall_s") or 0)
+    pack_margin = 180  # leave time to pack + write the artifact before a platform hard-kill
+    cmd = [sys.executable, os.path.join(work, "scripts", "run_hybrid.py"), "--config", cfgp]
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    if wall > pack_margin:
+        proc = subprocess.Popen(cmd, cwd=work, env=env)
+        try:
+            rc = proc.wait(timeout=wall - pack_margin)
+        except subprocess.TimeoutExpired:
+            print(f"LOCALRL_WALL_BUDGET {{wall}}s: stopping run_hybrid after {{time.time()-t0:.0f}}s to pack artifact", flush=True)
+            proc.terminate()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            rc = 124
+    else:
+        rc = subprocess.call(cmd, cwd=work, env=env)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as t:
         for d, _, files in os.walk(out):
@@ -112,7 +129,7 @@ def pip_requirements(cfg: dict) -> list[str]:
     return req
 
 
-def build_job(cfg: dict, out_path: str, max_inline_mb: float = 20.0, max_artifact_mb: float = 40.0) -> dict:
+def build_job(cfg: dict, out_path: str, max_inline_mb: float = 20.0, max_artifact_mb: float = 512.0) -> dict:
     """Write the job file. cfg is run_hybrid's option dict (same one used locally). Returns {path, rev, size_mb}."""
     cfg = dict(cfg)
     init_b64 = ""

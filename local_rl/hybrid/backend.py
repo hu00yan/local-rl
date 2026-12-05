@@ -16,7 +16,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
-import torch
+# torch is imported inside methods so probe/job-pack work on a CPU box without torch installed.
 
 
 @dataclass
@@ -75,6 +75,7 @@ class Backend:
     def _load(cfg: BackendConfig):
         from ..llm import load_model
         if cfg.mode == "full":
+            import torch
             from transformers import AutoModelForCausalLM, AutoTokenizer
             tok = AutoTokenizer.from_pretrained(cfg.model)
             tok.padding_side = "left"
@@ -105,24 +106,26 @@ class Backend:
         os.replace(tmp, os.path.join(path, "trainable.safetensors"))  # atomic: a crash never leaves a half-written ckpt
         return path
 
-    @torch.no_grad()
     def load_trainable(self, path: str) -> None:
+        import torch
         from safetensors.torch import load_file
         sd = load_file(os.path.join(path, "trainable.safetensors"))
         named = self.trainable_named()
         missing = set(named) - set(sd)
         if missing:
             raise KeyError(f"checkpoint lacks {len(missing)} trainable tensors, e.g. {sorted(missing)[:2]}")
-        for n, p in named.items():
-            p.copy_(sd[n].to(p.dtype))
+        with torch.no_grad():
+            for n, p in named.items():
+                p.copy_(sd[n].to(p.dtype))
 
     def snapshot(self) -> dict[str, torch.Tensor]:
         return {n: p.detach().clone().cpu() for n, p in self.trainable_named().items()}
 
-    @torch.no_grad()
     def restore(self, snap: dict[str, torch.Tensor]) -> None:
-        for n, p in self.trainable_named().items():
-            p.copy_(snap[n])
+        import torch
+        with torch.no_grad():
+            for n, p in self.trainable_named().items():
+                p.copy_(snap[n])
 
     def delta_l2(self, snap: dict[str, torch.Tensor]) -> float:
         return float(sum(((p.detach().cpu().float() - snap[n].float()) ** 2).sum() for n, p in self.trainable_named().items()) ** 0.5)
@@ -144,6 +147,7 @@ class Backend:
         if self.cfg.optimizer == "adafactor":
             from transformers.optimization import Adafactor
             return Adafactor(params, lr=lr, scale_parameter=False, relative_step=False)
+        import torch
         return torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
 
     def policy(self, temperature: float = 0.0, max_new_tokens: int = 48):

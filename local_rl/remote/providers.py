@@ -179,9 +179,12 @@ class KaggleProvider:
         rem = float(re.sub(r"[^0-9.]", "", str(gpu[0].get("remaining") or "0")) or 0)  # CLI may print "30.00h"
         detail["gpu_remaining_h"] = rem
         detail["refresh_at"] = gpu[0].get("refreshAt")
-        if rem < max(self.min_h, 0.0):
-            return Probe("kaggle", False, f"GPU weekly quota exhausted ({rem:.1f}h left, refreshes {gpu[0].get('refreshAt')})", "T4x2", detail=detail)
-        return Probe("kaggle", True, f"GPU quota {rem:.1f}h remaining", "T4x2", detail=detail)
+        need = max(self.min_h, float(est_hours))
+        if rem < need:
+            return Probe("kaggle", False,
+                         f"GPU weekly quota too low ({rem:.1f}h left, need {need:.1f}h, refreshes {gpu[0].get('refreshAt')})",
+                         "T4x2", detail=detail)
+        return Probe("kaggle", True, f"GPU quota {rem:.1f}h remaining (need {need:.1f}h)", "T4x2", detail=detail)
 
     def _username(self) -> str | None:
         u = os.environ.get("LOCALRL_KAGGLE_USER") or os.environ.get("KAGGLE_USERNAME")
@@ -205,7 +208,8 @@ class KaggleProvider:
                 "machine_shape": "NvidiaTeslaT4",   # = T4 x2. Omitting it gives P100, which current PyTorch wheels no longer support
                 "dataset_sources": [], "competition_sources": [], "kernel_sources": []}
         json.dump(meta, open(os.path.join(kdir, "kernel-metadata.json"), "w"), indent=1)
-        push = self.r.run([self.cli, "kernels", "push", "-p", kdir], timeout=300)
+        # `-t` is Kaggle's official kernel wall cap (seconds); this is what actually stops the GPU billing.
+        push = self.r.run([self.cli, "kernels", "push", "-p", kdir, "-t", str(int(timeout_s))], timeout=300)
         if push.rc != 0 or "error" in push.out.lower():
             return RunOutcome("kaggle", False, push.rc or 1, push.out, detail={"stage": "push"})
         ref = f"{user}/{slug}"
