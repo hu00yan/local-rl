@@ -11,7 +11,7 @@ import pytest
 from local_rl.remote.jobpack import build_job
 from local_rl.remote.orchestrate import choose_order, ingest, run_remote
 from local_rl.remote.providers import (ColabProvider, KaggleProvider, Probe, RunOutcome, colab_gpu_for, kaggle_fits,
-                                       model_size_b, parse_stdout_artifact)
+                                       flatten_kernel_log, model_size_b, parse_exit, parse_stdout_artifact)
 from local_rl.remote.runner import Res
 
 CFG = {"preset": "gpu-7b-qlora", "out": "x", "init": ""}
@@ -201,6 +201,19 @@ def test_kaggle_run_pushes_polls_and_pulls_back(tmp_path, monkeypatch):
     failed = FakeRunner({"kernels push": Res(1, "403 Forbidden: phone verification required")})
     o = KaggleProvider(failed, cli="kaggle").run(str(job), CFG, str(tmp_path / "f"))
     assert not o.started                                                                    # push failure -> fallback-eligible
+
+
+
+def test_parse_exit_reads_kaggle_json_array_logs():
+    raw = """LOCALRL_EXIT {"rc": 3, "wall_s": 1}\n"""
+    assert parse_exit(raw, 1) == 3
+    kaggle = (
+        '[{"stream_name":"stdout","time":1.0,"data":"extracted repo to /x\\n"}'
+        ',{"stream_name":"stdout","time":2.0,"data":"LOCALRL_EXIT {\\"rc\\": 0, \\"wall_s\\": 12.5}\\n"}]'
+    )
+    assert "extracted repo to /x" in flatten_kernel_log(kaggle)
+    assert parse_exit(kaggle, 1) == 0
+    assert parse_exit("no marker", 7) == 7
 
 
 def test_colab_run_parses_stdout_artifact_and_stops_only_its_session(tmp_path):

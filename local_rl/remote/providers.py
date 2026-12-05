@@ -131,8 +131,21 @@ def parse_stdout_artifact(text: str) -> bytes | None:
     return base64.b64decode("".join(lines[i + 1:j]))
 
 
+def flatten_kernel_log(text: str) -> str:
+    """Kaggle `kernels output` writes a JSON array of {stream_name,time,data}; Colab logs are plain text."""
+    s = text.strip()
+    if s.startswith("["):
+        try:
+            events = json.loads(s)
+        except json.JSONDecodeError:
+            return text
+        if isinstance(events, list) and events and isinstance(events[0], dict) and "data" in events[0]:
+            return "".join(str(e.get("data") or "") for e in events)
+    return text
+
+
 def parse_exit(text: str, default: int) -> int:
-    m = re.findall(r"LOCALRL_EXIT (\{.*\})", text)
+    m = re.findall(r"LOCALRL_EXIT (\{.*\})", flatten_kernel_log(text))
     return json.loads(m[-1])["rc"] if m else (default or 1)
 
 
@@ -233,6 +246,7 @@ class KaggleProvider:
         for f in os.listdir(odir):
             if f.endswith(".log"):
                 log += open(os.path.join(odir, f), errors="replace").read()
+        log = flatten_kernel_log(log)
         started = "extracted repo to" in log or art is not None or "complete" in status
         rc = parse_exit(log, 0 if "complete" in status else 1)
         return RunOutcome("kaggle", started, rc, log, art, {"ref": ref, "final_status": status.strip()[:80], "gpu": "T4x2"})
